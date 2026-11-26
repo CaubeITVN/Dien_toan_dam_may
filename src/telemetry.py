@@ -96,6 +96,16 @@ def _read_cgroup_memory_limit_mb() -> float | None:
                 return round(val / (1024.0 * 1024.0), 1)
         except (OSError, ValueError):
             pass
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return round(int(parts[1]) / 1024.0, 1)
+        except (OSError, ValueError):
+            pass
     return None
 
 

@@ -102,3 +102,25 @@ def test_cloud_sync_requires_admin_and_lazy_fetch_pdf(cloud_client, monkeypatch)
     assert pdf_resp.status_code == 200 and pdf_resp.content.startswith(b"%PDF")
     img_resp = cloud_client.get("/api/page/qd_125/1.png")
     assert img_resp.status_code == 200 and img_resp.content.startswith(b"\x89PNG")
+
+
+def test_notebook_only_ui_mode(cloud_client, monkeypatch):
+    monkeypatch.delenv("NOTEBOOK_ONLY_UI", raising=False)
+    r_default = cloud_client.get("/")
+    assert r_default.status_code == 200
+    assert "Cổng Quản lý và Khai thác Tài liệu Lưu trữ Số hóa" in r_default.text
+    assert 'id="notebook-only-css"' not in r_default.text
+    assert cloud_client.get("/api/cloud/status").json()["service"]["notebook_only_ui"] is False
+
+    monkeypatch.setenv("NOTEBOOK_ONLY_UI", "1")
+    r_nb = cloud_client.get("/")
+    assert r_nb.status_code == 200
+    assert 'id="notebook-only-css"' in r_nb.text
+    assert ".hide-when-notebook-only{display:none!important}" in r_nb.text
+    assert 'id="btnQuickAuth"' in r_nb.text
+
+    r_cloud = cloud_client.get("/cloud")
+    assert r_cloud.status_code == 200
+    assert 'id="notebook-only-css"' in r_cloud.text
+    assert 'id="cloudAuthBtn"' in r_cloud.text
+    assert cloud_client.get("/api/cloud/status").json()["service"]["notebook_only_ui"] is True

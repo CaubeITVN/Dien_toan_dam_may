@@ -199,8 +199,9 @@
     <span>☁️ Bảng điều khiển Hạ tầng &amp; Vận hành Đám mây — Hệ thống Lưu trữ Số hóa RAG</span>
   </div>
   <div class="nav-actions">
-    <a class="btn" href="/">🏛️ Cổng Quản lý Lưu trữ</a>
-    <a class="btn" href="/notebooklm">📑 Giao diện NotebookLM</a>
+    <a class="btn hide-when-notebook-only" href="/">🏛️ Cổng Quản lý Lưu trữ</a>
+    <a class="btn" id="navNotebookBtn" href="/notebooklm">📑 Giao diện NotebookLM</a>
+    <button class="btn" id="cloudAuthBtn" type="button" onclick="handleCloudAuth()">🔐 Đăng nhập Admin</button>
     <button class="btn" onclick="loadCloudStatus()">🔄 Làm mới ngay</button>
   </div>
 </header>
@@ -248,7 +249,7 @@
     <div class="arch-flow">
       <div class="arch-node">
         <strong>Tầng 1 · Truy cập HTTPS &amp; Giao diện</strong>
-        <span>Cổng Quản lý Lưu trữ (/), Không gian nghiên cứu RAG (/notebooklm) và Giám sát (/cloud).</span>
+        <span id="archTier1Desc">Cổng Quản lý Lưu trữ (/), Không gian nghiên cứu RAG (/notebooklm) và Giám sát (/cloud).</span>
       </div>
       <div class="arch-node">
         <strong>Tầng 2 · Compute Container Phi Trạng thái</strong>
@@ -405,13 +406,100 @@ async function loadCloudStatus() {
   }
 }
 
-async function triggerCloudSync(action) {
-  const msg = document.getElementById("syncMsg");
+let _cloudUser = null;
+
+function applyNotebookOnlyCloudNav() {
+  if (!window.__NOTEBOOK_ONLY_UI) return;
+  const nb = document.getElementById("navNotebookBtn");
+  if (nb) nb.setAttribute("href", "/");
+  const desc = document.getElementById("archTier1Desc");
+  if (desc) desc.textContent = "Không gian Hỏi đáp RAG NotebookLM (/) và Bảng giám sát Hạ tầng (/cloud).";
+}
+
+function updateCloudAuthBtn() {
+  const btn = document.getElementById("cloudAuthBtn");
+  if (!btn) return;
+  if (_cloudUser) {
+    btn.textContent = `👤 ${_cloudUser.username || "admin"} · Thoát`;
+    btn.title = "Bấm để đăng xuất";
+  } else {
+    btn.textContent = "🔐 Đăng nhập Admin";
+    btn.title = "Đăng nhập Quản trị viên để đồng bộ thủ công";
+  }
+}
+
+async function refreshCloudAuth() {
   const token = localStorage.getItem("archive_token") || "";
   if (!token) {
-    msg.style.color = "#92400e";
-    msg.textContent = "Vui lòng đăng nhập tài khoản quản trị ở Cổng chính (/) trước khi đồng bộ.";
+    _cloudUser = null;
+    updateCloudAuthBtn();
     return;
+  }
+  try {
+    const res = await fetch("/api/auth/me", { headers: { "Authorization": `Bearer ${token}` } });
+    const me = await res.json();
+    if (me && me.authenticated && me.user) {
+      _cloudUser = me.user;
+    } else {
+      _cloudUser = null;
+      localStorage.removeItem("archive_token");
+    }
+  } catch {
+    _cloudUser = null;
+  }
+  updateCloudAuthBtn();
+}
+
+async function handleCloudAuth(forceLoginOnly = false) {
+  if (_cloudUser && !forceLoginOnly) {
+    const token = localStorage.getItem("archive_token") || "";
+    try { await fetch("/api/auth/logout", { method: "POST", headers: token ? { "Authorization": `Bearer ${token}` } : {} }); } catch {}
+    localStorage.removeItem("archive_token");
+    _cloudUser = null;
+    updateCloudAuthBtn();
+    return false;
+  }
+  const pw = window.prompt("Nhập mật khẩu Quản trị viên (tài khoản admin):");
+  if (!pw) return false;
+  const msg = document.getElementById("syncMsg");
+  try {
+    const res = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "admin", password: pw }),
+    });
+    const out = await res.json();
+    if (!res.ok || !out.token) {
+      if (msg) {
+        msg.style.color = "#991b1b";
+        msg.textContent = out.detail || "Đăng nhập thất bại.";
+      }
+      return false;
+    }
+    localStorage.setItem("archive_token", out.token);
+    _cloudUser = out.user || { username: "admin", role: "admin" };
+    updateCloudAuthBtn();
+    return true;
+  } catch {
+    if (msg) {
+      msg.style.color = "#991b1b";
+      msg.textContent = "Lỗi mạng khi đăng nhập Quản trị viên.";
+    }
+    return false;
+  }
+}
+
+async function triggerCloudSync(action) {
+  const msg = document.getElementById("syncMsg");
+  let token = localStorage.getItem("archive_token") || "";
+  if (!token) {
+    const ok = await handleCloudAuth(true);
+    if (!ok) {
+      msg.style.color = "#92400e";
+      msg.textContent = "Cần đăng nhập Quản trị viên trước khi đồng bộ.";
+      return;
+    }
+    token = localStorage.getItem("archive_token") || "";
   }
   msg.style.color = "#1d4ed8";
   msg.textContent = "Đang thực hiện đồng bộ...";
@@ -436,6 +524,8 @@ async function triggerCloudSync(action) {
   }
 }
 
+applyNotebookOnlyCloudNav();
+refreshCloudAuth();
 loadCloudStatus();
 setInterval(loadCloudStatus, 10000);
 </script>

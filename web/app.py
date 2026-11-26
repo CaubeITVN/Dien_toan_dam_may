@@ -25,7 +25,7 @@ from urllib.parse import unquote
 import pymupdf
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -212,20 +212,43 @@ def doc_summary(doc_id: str) -> dict:
     }
 
 
+def _is_notebook_only_ui() -> bool:
+    return os.environ.get("NOTEBOOK_ONLY_UI", "").strip().lower() in ("1", "true", "yes")
+
+
+def _serve_html_page(filename: str) -> Response:
+    headers = {"Cache-Control": "no-cache, must-revalidate"}
+    path = STATIC_DIR / filename
+    if not _is_notebook_only_ui():
+        return FileResponse(path, headers=headers)
+    html = path.read_text(encoding="utf-8")
+    inject = (
+        '<style id="notebook-only-css">.hide-when-notebook-only{display:none!important}</style>'
+        "<script>window.__NOTEBOOK_ONLY_UI=true;</script>"
+    )
+    if "</head>" in html:
+        html = html.replace("</head>", f"{inject}</head>", 1)
+    else:
+        html = inject + html
+    return HTMLResponse(html, headers=headers)
+
+
 @app.get("/")
 def index():
-    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache, must-revalidate"})
+    if _is_notebook_only_ui():
+        return _serve_html_page("notebooklm.html")
+    return _serve_html_page("index.html")
 
 
 @app.get("/notebooklm")
 @app.get("/notebook")
 def notebooklm_view():
-    return FileResponse(STATIC_DIR / "notebooklm.html", headers={"Cache-Control": "no-cache, must-revalidate"})
+    return _serve_html_page("notebooklm.html")
 
 
 @app.get("/cloud")
 def cloud_dashboard_view():
-    return FileResponse(STATIC_DIR / "cloud.html", headers={"Cache-Control": "no-cache, must-revalidate"})
+    return _serve_html_page("cloud.html")
 
 
 @app.get("/healthz")
@@ -271,6 +294,7 @@ def cloud_status():
             "name": "Thai Nguyen Digital Archive Cloud RAG",
             "version": "2.0.0-cloud",
             "stateless_env": os.environ.get("CLOUD_STATELESS_ENV", "").strip() in ("1", "true", "yes"),
+            "notebook_only_ui": _is_notebook_only_ui(),
         },
         "telemetry": get_telemetry().snapshot(),
         "storage": get_cloud_store().status(),

@@ -395,7 +395,11 @@ async function uploadPdfFile(file) {
     await Promise.all([loadDocs(), loadStatus()]);
     msg.textContent = d.n_missing ? `Đã thêm; ${d.n_missing}/${d.n_pages} trang là scan chưa OCR nên chưa tìm được.` : "Đã thêm vào nguồn.";
     openSource(d.doc_id);
-  } catch (err) { msg.textContent = "Lỗi: " + err.message; }
+  } catch (err) {
+    msg.textContent = err.status === 401
+      ? "Lỗi: Cần bấm '🔐 Đăng nhập' ở thanh trên cùng trước khi tải PDF lên."
+      : "Lỗi: " + err.message;
+  }
 }
 $("upFile").onchange = async (e) => {
   const file = e.target.files[0]; e.target.value = "";
@@ -854,7 +858,47 @@ function syncLlmAuthUI() {
   const isAdmin = S.user && S.user.role === "admin";
   const box = $("llmAuthBox");
   if (box) box.classList.toggle("hidden", !!isAdmin);
+  const qBtn = $("btnQuickAuth");
+  if (qBtn) {
+    if (S.user) {
+      qBtn.textContent = `👤 ${S.user.username || "admin"} · Thoát`;
+      qBtn.title = "Bấm để đăng xuất";
+    } else {
+      qBtn.textContent = "🔐 Đăng nhập";
+      qBtn.title = "Đăng nhập Quản trị viên để tải PDF lên hoặc truy cập hồ sơ nội bộ";
+    }
+  }
 }
+async function handleQuickAuth() {
+  if (S.user) {
+    try { await fetch("/api/auth/logout", {method: "POST", headers: authHeaders()}); } catch {}
+    try { localStorage.removeItem("archive_token"); } catch {}
+    S.user = null;
+    docCache.clear();
+    syncLlmAuthUI();
+    Promise.all([loadDocs(), loadStatus()]).catch(() => {});
+    return;
+  }
+  const pw = window.prompt("Nhập mật khẩu Quản trị viên (tài khoản admin):");
+  if (!pw) return;
+  try {
+    const res = await api("/api/auth/login", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({username: "admin", password: pw}),
+    });
+    if (res && res.token) {
+      try { localStorage.setItem("archive_token", res.token); } catch {}
+      S.user = res.user || {username: "admin", role: "admin"};
+      docCache.clear();
+      syncLlmAuthUI();
+      Promise.all([loadDocs(), loadStatus()]).catch(() => {});
+    }
+  } catch (e) {
+    alert(e.message || "Đăng nhập thất bại.");
+  }
+}
+if ($("btnQuickAuth")) $("btnQuickAuth").onclick = handleQuickAuth;
 async function refreshAuth() {
   try {
     const me = await api("/api/auth/me");
@@ -946,8 +990,13 @@ async function refreshLlm() {
         ? `Trợ lý AI Đám mây · ${shortName}`
         : `OpenRouter · chưa cấu hình máy chủ`;
       if (cfgBtn) {
-        cfgBtn.classList.add("hidden");
-        cfgBtn.classList.remove("needs-key");
+        if (S.llm.has_api_key) {
+          cfgBtn.classList.add("hidden");
+          cfgBtn.classList.remove("needs-key");
+        } else {
+          cfgBtn.classList.remove("hidden");
+          cfgBtn.classList.add("needs-key");
+        }
       }
     } else {
       const name = (S.llm.local_model || S.llm.model || "").split("/").pop();
