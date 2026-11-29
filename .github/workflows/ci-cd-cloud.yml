@@ -45,21 +45,36 @@ jobs:
   deploy-huggingface-space:
     name: Deploy Decoupled Runtime to Hugging Face Space
     needs: test-and-verify
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.HF_TOKEN != ''
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
+      - name: Check HF_TOKEN availability
+        id: check_hf
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -n "$HF_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
+        if: steps.check_hf.outputs.enabled == 'true'
         uses: actions/checkout@v4
 
       - name: Set up Python 3.10
+        if: steps.check_hf.outputs.enabled == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
 
       - name: Install huggingface_hub
+        if: steps.check_hf.outputs.enabled == 'true'
         run: pip install --no-cache-dir huggingface_hub
 
       - name: Deploy code and sync secrets
+        if: steps.check_hf.outputs.enabled == 'true'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
