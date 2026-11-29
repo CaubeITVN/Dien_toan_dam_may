@@ -21,6 +21,7 @@ COLOR_MIN_SAT = 60
 FLATTEN_KERNEL = 51          # px ở 300 DPI, lớn hơn nét chữ (~5–8 px) để phép đóng xóa hết chữ, chỉ còn nền
 MAX_SKEW_DEG = 5.0
 SKEW_STEP_DEG = 0.25
+MIN_APPLY_SKEW_DEG = 0.5
 RED_MIN_SAT, RED_MIN_VAL = 70, 60
 
 
@@ -98,7 +99,7 @@ def preprocess(rgb: np.ndarray, steps: tuple[str, ...] = ALL_STEPS) -> Preproces
             img = flatten_background(img)
         elif step == "deskew" and img.ndim == 2:
             skew = estimate_skew(img)
-            if abs(skew) >= SKEW_STEP_DEG:
+            if abs(skew) >= MIN_APPLY_SKEW_DEG:
                 img = rotate(img, skew)
         elif step == "denoise" and img.ndim == 2:
             img = cv2.medianBlur(img, 3)

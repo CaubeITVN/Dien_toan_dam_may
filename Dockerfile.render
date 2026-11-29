@@ -5,12 +5,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HF_HOME=/app/.cache/huggingface \
     CLOUD_STATELESS_ENV=1 \
     ASYNC_STARTUP=1 \
-    OCR_RENDER_DPI=180 \
+    OCR_RENDER_DPI=240 \
     OMP_THREAD_LIMIT=1 \
     MALLOC_ARENA_MAX=2 \
     DENSE=0 \
     LLM_PROVIDER=openrouter \
     OPENROUTER_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free \
+    OPENROUTER_VISION_MODEL=nvidia/nemotron-3.5-super-vl:free \
     PORT=10000
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -25,7 +26,9 @@ WORKDIR /app
 COPY requirements-render.txt .
 RUN pip install --no-cache-dir -r requirements-render.txt
 
-RUN mkdir -p /app/.cache/huggingface /app/data/uploads /app/data/processed /app/data/raw /app/data/ocr /app/models/dense /app/cloud_volume
+RUN mkdir -p /app/.cache/huggingface /app/data/uploads /app/data/processed /app/data/raw /app/data/ocr /app/models/dense /app/models/tessdata /app/cloud_volume
+
+RUN python -c "import urllib.request; urllib.request.urlretrieve('https://github.com/tesseract-ocr/tessdata_best/raw/main/vie.traineddata', '/app/models/tessdata/vie.traineddata')" || true
 
 COPY . .
 

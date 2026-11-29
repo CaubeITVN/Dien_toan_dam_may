@@ -25,6 +25,7 @@ TESSDATA_DIR = MODELS_DIR / "tessdata"
 # cả trang giảm ~1 điểm (trong nhiễu): con dấu đỏ đè khối chữ ký, không bỏ thì mất dòng chức vụ + họ tên người ký
 # (cp_219934 tr. 8). deskew/denoise không giúp nên tắt.
 DEFAULT_STEPS: tuple[str, ...] = ("remove_red", "gray", "flatten", "binarize")
+UPLOAD_STEPS: tuple[str, ...] = ("remove_red", "gray", "flatten", "deskew", "binarize")
 
 TESS_LANG = "vie"
 TESS_CONFIG = "--oem 1 --psm 3"
@@ -330,27 +331,49 @@ def _ocr_task(task: tuple) -> dict:
 def ocr_document(pdf_path: Path, doc_id: str, engine=None, cache_dir: Path = OCR_DIR) -> list[dict]:
     """OCR một PDF bất kỳ (dùng cho tệp tải lên), cùng ba bước như kho chính, có cache:
     cả trang cho trang scan · vùng đầu trang 1 nếu là trang chữ số · khối họ tên người ký trên trang scan.
-    `engine=None`: tự tạo TesseractEngine. Trả các bản ghi cache (có `from_cache`)."""
+    Với Tesseract thật, gọi thêm Vision-OCR (nếu có API key) chỉ để đọc ảnh đầu trang 1 & chữ ký.
+    `engine=None`: tự tạo TesseractEngine. Trả các bản ghi cache (có `from_cache`).
+    """
     from src.pdf_io import load_pages, render_page
 
     pages = load_pages(pdf_path)
-    engine = engine or TesseractEngine()
+    engine = engine or TesseractEngine(steps=UPLOAD_STEPS)
+    use_vlm = isinstance(engine, TesseractEngine)
     records = []
     for page in pages:
         if page.is_scan:
             records.append(ocr_page_cached(doc_id, page.page_no, render_page(pdf_path, page.page_no), engine,
                                            cache_dir))
             gc.collect()
+    header_done = False
     if pages and pages[0].layer_kind == "digital":
         image = header_crop(render_page(pdf_path, 1))
         records.append(ocr_page_cached(doc_id, 1, image, engine, cache_dir, part="header"))
+        header_done = True
     page_no = signature_page(doc_id, cache_dir)
     if page_no is not None:
-        x0, y0, x1, y1 = signature_box(load_cached(doc_id, page_no, cache_dir))
-        image = render_page(pdf_path, page_no)[y0:y1, x0:x1]
-        sign_engine = (TesseractEngine(steps=SIGN_STEPS, config=SIGN_CONFIG)
-                       if isinstance(engine, TesseractEngine) else engine)   # engine giả trong test
-        records.append(ocr_page_cached(doc_id, page_no, image, sign_engine, cache_dir, part="sign"))
+        rec = load_cached(doc_id, page_no, cache_dir)
+        box = signature_box(rec)
+        if box is not None:
+            x0, y0, x1, y1 = box
+            image = render_page(pdf_path, page_no)[y0:y1, x0:x1]
+            sign_engine = (TesseractEngine(steps=SIGN_STEPS, config=SIGN_CONFIG)
+                           if isinstance(engine, TesseractEngine) else engine)   # engine giả trong test
+            records.append(ocr_page_cached(doc_id, page_no, image, sign_engine, cache_dir, part="sign"))
+            if use_vlm:
+                try:
+                    from src.vlm_ocr import vlm_ocr_signature
+
+                    vlm_ocr_signature(pdf_path, doc_id, page_no, box, tuple(rec["image_shape"]), cache_dir)
+                except Exception:
+                    pass
+    if use_vlm and pages and (pages[0].is_scan or header_done):
+        try:
+            from src.vlm_ocr import vlm_ocr_header
+
+            vlm_ocr_header(pdf_path, doc_id, cache_dir)
+        except Exception:
+            pass
     gc.collect()
     return records
 

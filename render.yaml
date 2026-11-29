@@ -12,7 +12,7 @@ services:
       - key: ASYNC_STARTUP
         value: "1"
       - key: OCR_RENDER_DPI
-        value: "180"
+        value: "240"
       - key: OMP_THREAD_LIMIT
         value: "1"
       - key: MALLOC_ARENA_MAX
@@ -23,6 +23,8 @@ services:
         value: openrouter
       - key: OPENROUTER_MODEL
         value: nvidia/nemotron-3-ultra-550b-a55b:free
+      - key: OPENROUTER_VISION_MODEL
+        value: nvidia/nemotron-3.5-super-vl:free
       - key: HF_STORAGE_REPO
         value: nhatlx205/tra-cuu-luu-tru-so-storage
       - key: APP_SECRET_KEY

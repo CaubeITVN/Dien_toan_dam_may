@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "doc_id": "TTTN_01",
+  "page_no": 5,
+  "part": "vlm_sign",
+  "image_key": "846f0f736940657eba9987cf12adf087f2333a08",
+  "model": "nvidia/nemotron-3.5-super-vl:free",
+  "fields": {
+    "signer": null,
+    "signer_title": null
+  }
+}

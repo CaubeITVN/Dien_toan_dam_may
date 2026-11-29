@@ -147,8 +147,8 @@ def find_doc_number(lines, page_no, flags: list[str] | None = None) -> FieldValu
         if m:
             num = m.group("num").rstrip(".,;")
             return FieldValue(num, page_no, off + m.start("num"), off + m.start("num") + len(num))
-        # OCR chèn dấu cách quanh "/": "Số: 242 /NQ-CP" → so trên dòng đã bỏ dấu cách đó; vị trí = cả dòng
-        m = _DOC_NUMBER.match(re.sub(r"[ \t]*/[ \t]*", "/", line))
+        # OCR chèn dấu cách quanh "/" hoặc "-": "Số: 4 /BC- SGD&ĐT" → so trên dòng đã bỏ dấu cách đó; vị trí = cả dòng
+        m = _DOC_NUMBER.match(re.sub(r"[ \t]*([/\-])[ \t]*", r"\1", line))
         if m:
             return FieldValue(m.group("num").rstrip(".,;"), page_no, off, off + len(line))
     # OCR làm vỡ số ký hiệu thành hai dòng: "Số: 3L" / "/BC-SGD&ĐT". Ghép, KHÔNG sửa chữ số, gắn cờ.
@@ -391,9 +391,16 @@ def text_is_certain(text: str, vocab: set[str] | None, min_ratio: float = MIN_VA
 
 
 def number_is_certain(number: str) -> bool:
-    """Số ký hiệu: phần trước dấu "/" đầu tiên phải là CHỮ SỐ (hoặc để trống); "3L/BC", "/I3t//BC" bị loại."""
-    head = number.split("/", 1)[0]
-    return bool(re.fullmatch(r"\d*", head)) and "//" not in number
+    """Số ký hiệu: phần trước dấu '/' hoặc '-' đầu tiên phải là CHỮ SỐ (hoặc để trống); không cụt đuôi '-' hoặc '/'."""
+    s = (number or "").strip()
+    if not s or s.endswith(("-", "/")) or "//" in s:
+        return False
+    head, sep, tail = s.partition("/")
+    if not sep:
+        head, sep, tail = s.partition("-")
+    if not sep:
+        return False
+    return bool(re.fullmatch(r"\d*", head)) and len(re.findall(r"[A-Za-zĐđ0-9]", tail)) >= 2
 
 
 def find_signer(lines, page_no) -> tuple[FieldValue | None, FieldValue | None]:
@@ -498,8 +505,12 @@ def extract_card(doc_id: str, pages: list[dict], max_year: int = 2026, vocab="au
     found["title"] = find_title(pages[0])
     fill_from_header_ocr(found, pages[0], max_year, card.flags)
     vocab = syllable_vocab() if vocab == "auto" else vocab
+    registry = signer_registry() if registry == "auto" else registry
     resolve_signer(found, pages, sign_page, vocab, card.flags, registry)
     keep_only_certain(found, first, vocab, card.flags)
+    fill_from_vlm_metadata(found, pages, first, max_year, vocab, registry, card.flags)
+    if found.get("doc_type") is None and found.get("subject") is None and found.get("title") is None:
+        found["title"] = _fallback_document_title(first)
     card.fields = {k: v for k, v in found.items() if v is not None}
     return card
 
@@ -576,8 +587,8 @@ def fill_from_header_ocr(found: dict, page: dict, max_year: int, flags: list[str
     text = page.get("header_ocr") or ""
     if not text:
         return
-    # OCR hay chèn dấu cách quanh "/": "12317 /UBND-CNN&XD" → "12317/UBND-CNN&XD"
-    lines = _lines_with_offsets(re.sub(r"[ \t]*/[ \t]*", "/", text))
+    # OCR hay chèn dấu cách quanh "/" hoặc "-": "12317 /UBND- CNN&XD" → "12317/UBND-CNN&XD"
+    lines = _lines_with_offsets(re.sub(r"[ \t]*([/\-])[ \t]*", r"\1", text))
     number = found.get("doc_number")
     if number is None or not re.match(r"\w*\d", number.value):
         ocr_num = find_doc_number(lines, page["page_no"])
@@ -607,6 +618,120 @@ def find_title(page: dict) -> FieldValue | None:
         return None
     i = page["text"].find(hint)
     return FieldValue(hint, page["page_no"], max(i, 0), i + len(hint) if i >= 0 else 0)
+
+
+def _fallback_document_title(page: dict) -> FieldValue | None:
+    """Tiêu đề dự phòng cho tài liệu không theo thể thức hành chính (tiểu luận, báo cáo học thuật...)."""
+    for line, off in _lines_with_offsets(page.get("text") or "")[:10]:
+        s = line.strip()
+        if len(s) < 8 or len(s) > 140:
+            continue
+        if not re.search(r"[A-Za-zÀ-ỹĐđ]{3,}", s):
+            continue
+        if _AGENCY_HEAD.match(s) or re.match(r"^(Trang\s+\d+|\d+[./-]\d+)", s, re.IGNORECASE):
+            continue
+        return FieldValue(s, page["page_no"], off, off + len(s))
+    return None
+
+
+def _canonical_vlm_doc_type(raw: str) -> str | None:
+    s = normalize_text(raw).strip()
+    if not s:
+        return None
+    if s in DOC_TYPE_TITLES.values() or s == "Công văn":
+        return s
+    asc = remove_diacritics(s).upper()
+    for k_asc, val in _TYPE_TITLE_KEYS:
+        if asc == k_asc or asc.startswith(k_asc + " "):
+            return val
+    return None
+
+
+def fill_from_vlm_metadata(
+    found: dict,
+    pages: list[dict],
+    first: dict,
+    max_year: int,
+    vocab: set[str] | None,
+    registry: set[str] | None,
+    flags: list[str],
+) -> None:
+    """Bổ sung/chuẩn hóa siêu dữ liệu từ kết quả Vision-OCR cắt ảnh đầu trang 1 và chữ ký.
+
+    Chỉ lấp trường thiếu hoặc số ký hiệu scan bị đọc hỏng; kiểm tra định dạng chặt, không đụng nội dung trang.
+    """
+    hdr = pages[0].get("vlm_header_meta") if pages else None
+    if isinstance(hdr, dict):
+        pno = pages[0]["page_no"]
+        raw_num = hdr.get("doc_number")
+        if isinstance(raw_num, str) and raw_num.strip():
+            norm_num = re.sub(r"[ \t]*([/\-])[ \t]*", r"\1", normalize_text(raw_num).strip()).strip(".,;:")
+            if (
+                re.match(r"^\d+[/\-][A-Za-zĐđ0-9.\-&/]+$", norm_num)
+                and number_is_certain(norm_num)
+                and (
+                    first.get("source") in OCR_SOURCES
+                    or found.get("doc_number") is None
+                    or "doc_number_blank" in flags
+                    or "doc_number_unreadable" in flags
+                )
+            ):
+                found["doc_number"] = FieldValue(norm_num, pno, 0, 0)
+                if "doc_number_from_vlm" not in flags:
+                    flags.append("doc_number_from_vlm")
+                for bad_flag in ("doc_number_blank", "doc_number_unreadable"):
+                    if bad_flag in flags:
+                        flags.remove(bad_flag)
+
+        if found.get("issue_date") is None and isinstance(hdr.get("issue_date"), str):
+            m = re.fullmatch(r"\s*(\d{1,2})/(\d{1,2})/(\d{4})\s*", hdr["issue_date"])
+            if m:
+                d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                if 1 <= d <= 31 and 1 <= mo <= 12 and MIN_YEAR <= y <= max_year:
+                    found["issue_date"] = FieldValue(f"{d:02d}/{mo:02d}/{y}", pno, 0, 0)
+                    if "issue_date_from_vlm" not in flags:
+                        flags.append("issue_date_from_vlm")
+                    for bad_flag in ("issue_date_blank", "issue_date_invalid"):
+                        if bad_flag in flags:
+                            flags.remove(bad_flag)
+
+        if found.get("doc_type") is None and isinstance(hdr.get("doc_type"), str):
+            dt = _canonical_vlm_doc_type(hdr["doc_type"])
+            if dt:
+                found["doc_type"] = FieldValue(dt, pno, 0, 0)
+                flags.append("doc_type_from_vlm")
+
+        if found.get("issuer") is None and isinstance(hdr.get("issuer"), str):
+            iss = normalize_text(hdr["issuer"]).strip(" .,:;")
+            if len(iss) >= 4 and text_is_certain(iss, vocab, min_ratio=0.75):
+                found["issuer"] = FieldValue(iss, pno, 0, 0)
+                flags.append("issuer_from_vlm")
+                if "issuer_unreadable" in flags:
+                    flags.remove("issuer_unreadable")
+
+        if found.get("subject") is None and isinstance(hdr.get("subject"), str):
+            subj = normalize_text(hdr["subject"]).strip()
+            if len(subj) >= 6:
+                found["subject"] = FieldValue(subj, pno, 0, 0)
+                flags.append("subject_from_vlm")
+
+    for p in pages:
+        sig = p.get("vlm_sign_meta")
+        if not isinstance(sig, dict):
+            continue
+        spno = p["page_no"]
+        if found.get("signer") is None and isinstance(sig.get("signer"), str):
+            cand = normalize_text(sig["signer"]).lstrip(_NAME_LEAD_NOISE + "-–").strip()
+            if _looks_like_name(cand) and name_is_certain(cand, vocab) and registry_verdict(cand, registry) != "conflict":
+                found["signer"] = FieldValue(cand, spno, 0, 0)
+                flags.append("signer_from_vlm")
+                for bad_flag in ("signer_unreadable", "signer_ambiguous"):
+                    if bad_flag in flags:
+                        flags.remove(bad_flag)
+        if found.get("signer_title") is None and isinstance(sig.get("signer_title"), str):
+            st = _clean_title(normalize_text(sig["signer_title"]).strip())
+            if st and text_is_certain(st, vocab, min_ratio=0.75):
+                found["signer_title"] = FieldValue(st, spno, 0, 0)
 
 
 # ---------- Đối sánh tên cơ quan (chương 3: Levenshtein) ----------

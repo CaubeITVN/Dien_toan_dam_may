@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "doc_id": "TTTN_01",
+  "page_no": 1,
+  "part": "vlm_header",
+  "image_key": "6c0cdc15f3a00daf55a2124cefcdc743718811f8",
+  "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+  "fields": {
+    "doc_type": "Báo cáo",
+    "doc_number": "21 /BC- SGD&ĐT",
+    "issue_date": "01/01/2010",
+    "issuer": "UBND TỈNH THÁI NGUYÊN",
+    "subject": "Tình hình thực hiện mục tiêu phổ cập giáo dục trung học cơ sở, phổ cập giáo dục trung học năm 2009 và một số mục tiêu, biện pháp lớn trong công tác phổ cập giáo dục trung học năm 2010"
+  }
+}

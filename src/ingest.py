@@ -18,12 +18,13 @@ from src.clean import CLEAN_VERSION, clean_page
 from src.config import DATA_DIR, MANIFEST_PATH, MODELS_DIR, OCR_DIR, RAW_DIR
 from src.ocr import load_cached
 from src.pdf_io import PageInfo, load_pages
+from src.vlm_ocr import load_vlm_cached
 
 PROCESSED_DIR = DATA_DIR / "processed"      # gitignore: có họ tên người ký
 PAGES_PATH = PROCESSED_DIR / "pages.jsonl"
 # Đổi khi bản ghi trang có thêm/bớt trường (2: title_hint, 3: header_ocr, 4: sửa chữ sau OCR + text_ocr);
 # cache tệp tải lên khác số này thì tính lại
-INGEST_VERSION = "5"     # 5: sign_ocr (khối chữ ký OCR lại sau khi xóa mực màu)
+INGEST_VERSION = "6"     # 6: vlm_header_meta / vlm_sign_meta (siêu dữ liệu đọc ảnh Vision-OCR)
 
 
 def page_raw_text(doc_id: str, page: PageInfo, ocr_dir: Path = OCR_DIR) -> tuple[str, str]:
@@ -52,6 +53,8 @@ def ingest_pdf(pdf_path: Path, doc_id: str | None = None, ocr_dir: Path = OCR_DI
             "title_hint": page.title_hint,
             "header_ocr": header_ocr_text(doc_id, page.page_no, ocr_dir) if page.page_no == 1 else "",
             "sign_ocr": header_ocr_text(doc_id, page.page_no, ocr_dir, part="sign"),
+            "vlm_header_meta": load_vlm_cached(doc_id, 1, ocr_dir, part="vlm_header") if page.page_no == 1 else None,
+            "vlm_sign_meta": load_vlm_cached(doc_id, page.page_no, ocr_dir, part="vlm_sign"),
         })
     return records
 
