@@ -7,6 +7,7 @@ import pymupdf
 import pytest
 
 from src.auth import PRESET_USERS, UserSession, get_auth_manager
+from src.chat_store import ChatSessionStore
 from src.cloud_store import CloudStorageManager, reset_cloud_store
 from src.qa import Assistant
 from src.telemetry import reset_telemetry
@@ -47,6 +48,7 @@ def cloud_client(tmp_path, monkeypatch):
         assistant=Assistant([p for p in sample_pages() if p["doc_id"] == "qd_125"]),
         paths={},
         meta={"qd_125": {"group": "test", "split": "dev"}},
+        chat_store=ChatSessionStore(data_dir / "chat_sessions.json"),
     )
     web_app.render_png.cache_clear()
     with TestClient(web_app.app) as c:
@@ -104,23 +106,17 @@ def test_cloud_sync_requires_admin_and_lazy_fetch_pdf(cloud_client, monkeypatch)
     assert img_resp.status_code == 200 and img_resp.content.startswith(b"\x89PNG")
 
 
-def test_notebook_only_ui_mode(cloud_client, monkeypatch):
-    monkeypatch.delenv("NOTEBOOK_ONLY_UI", raising=False)
-    r_default = cloud_client.get("/")
-    assert r_default.status_code == 200
-    assert "Cổng Quản lý và Khai thác Tài liệu Lưu trữ Số hóa" in r_default.text
-    assert 'id="notebook-only-css"' not in r_default.text
-    assert cloud_client.get("/api/cloud/status").json()["service"]["notebook_only_ui"] is False
-
-    monkeypatch.setenv("NOTEBOOK_ONLY_UI", "1")
-    r_nb = cloud_client.get("/")
-    assert r_nb.status_code == 200
-    assert 'id="notebook-only-css"' in r_nb.text
-    assert ".hide-when-notebook-only{display:none!important}" in r_nb.text
-    assert 'id="btnQuickAuth"' in r_nb.text
+def test_notebooklm_is_primary_ui_and_archive_portal_removed(cloud_client):
+    r_root = cloud_client.get("/")
+    assert r_root.status_code == 200
+    assert 'id="sessionList"' in r_root.text
+    assert 'id="newChatBtn"' in r_root.text
+    assert 'id="btnQuickAuth"' in r_root.text
+    assert "Cổng Lưu trữ Thái Nguyên" not in r_root.text
 
     r_cloud = cloud_client.get("/cloud")
     assert r_cloud.status_code == 200
-    assert 'id="notebook-only-css"' in r_cloud.text
     assert 'id="cloudAuthBtn"' in r_cloud.text
-    assert cloud_client.get("/api/cloud/status").json()["service"]["notebook_only_ui"] is True
+    assert "Cổng Quản lý Lưu trữ" not in r_cloud.text
+
+    assert cloud_client.get("/api/archive/dossiers").status_code == 404

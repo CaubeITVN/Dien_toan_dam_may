@@ -10,8 +10,6 @@ Chạy từ gốc Du_an/:  python -m src.cli serve   (hoặc uvicorn web.app:app
 """
 from __future__ import annotations
 
-import csv
-import io
 import os
 import re
 import threading
@@ -25,14 +23,14 @@ from urllib.parse import unquote
 import pymupdf
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from src import uploads
 from src.archive import ArchiveManager, get_archive_manager
 from src.archive_qa import get_session_manager, handle_archive_query
-from src.archive_search import SearchFilter, faceted_search
+from src.chat_store import ChatSessionStore, get_chat_store
 from src.cloud_store import get_cloud_store
 from src.config import DATA_DIR, MODELS_DIR, OCR_DIR, RAW_DIR
 from src.ingest import PAGES_PATH, read_jsonl, read_manifest
@@ -81,10 +79,10 @@ def _archive_mgr() -> ArchiveManager:
         return state["archive_mgr"]
 
 
-def _safe_csv_cell(val: object) -> object:
-    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
-        return "'" + val
-    return val
+def _chat_store() -> ChatSessionStore:
+    with _state_lock:
+        cs = state.get("chat_store")
+    return cs if cs is not None else get_chat_store()
 
 
 def load_state(pages_path: Path = PAGES_PATH) -> None:
@@ -93,6 +91,7 @@ def load_state(pages_path: Path = PAGES_PATH) -> None:
     meta = {r["doc_id"]: r for r in read_manifest()} if pages else {}
     paths = {d: RAW_DIR / f"{d}.pdf" for d in {p["doc_id"] for p in pages}}
     archive_mgr = ArchiveManager(auto_save=True)
+    _chat_store().reload()
 
     for doc_id, pdf, up_pages, up_meta in uploads.list_uploads(UPLOAD_DIR, OCR_DIR):
         pages.extend(up_pages)
@@ -139,8 +138,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Cổng Quản lý Tài liệu Lưu trữ Số hóa tỉnh Thái Nguyên",
-    description="Hệ thống quản lý, tra cứu và hỏi đáp thông minh tài liệu lưu trữ số hóa bằng AI (LLM + RAG)",
+    title="Trợ lý Hỏi đáp Tài liệu — NotebookLM Cloud RAG",
+    description="Không gian chat hỏi đáp tài liệu số hóa có lưu phiên (LLM + RAG)",
     lifespan=lifespan,
 )
 
@@ -212,43 +211,16 @@ def doc_summary(doc_id: str) -> dict:
     }
 
 
-def _is_notebook_only_ui() -> bool:
-    return os.environ.get("NOTEBOOK_ONLY_UI", "").strip().lower() in ("1", "true", "yes")
-
-
-def _serve_html_page(filename: str) -> Response:
-    headers = {"Cache-Control": "no-cache, must-revalidate"}
-    path = STATIC_DIR / filename
-    if not _is_notebook_only_ui():
-        return FileResponse(path, headers=headers)
-    html = path.read_text(encoding="utf-8")
-    inject = (
-        '<style id="notebook-only-css">.hide-when-notebook-only{display:none!important}</style>'
-        "<script>window.__NOTEBOOK_ONLY_UI=true;</script>"
-    )
-    if "</head>" in html:
-        html = html.replace("</head>", f"{inject}</head>", 1)
-    else:
-        html = inject + html
-    return HTMLResponse(html, headers=headers)
-
-
 @app.get("/")
-def index():
-    if _is_notebook_only_ui():
-        return _serve_html_page("notebooklm.html")
-    return _serve_html_page("index.html")
-
-
 @app.get("/notebooklm")
 @app.get("/notebook")
-def notebooklm_view():
-    return _serve_html_page("notebooklm.html")
+def index():
+    return FileResponse(STATIC_DIR / "notebooklm.html", headers={"Cache-Control": "no-cache, must-revalidate"})
 
 
 @app.get("/cloud")
 def cloud_dashboard_view():
-    return _serve_html_page("cloud.html")
+    return FileResponse(STATIC_DIR / "cloud.html", headers={"Cache-Control": "no-cache, must-revalidate"})
 
 
 @app.get("/healthz")
@@ -278,7 +250,8 @@ def readyz():
 @app.get("/api/cloud/status")
 def cloud_status():
     """Tổng hợp trạng thái vận hành đám mây, tài nguyên Container, lưu trữ bền vững và LLM."""
-    corpus = {"n_docs": 0, "n_pages": 0, "n_chunks": 0, "n_fonds": 0, "n_dossiers": 0}
+    n_sessions = len(_chat_store().list_sessions())
+    corpus = {"n_docs": 0, "n_pages": 0, "n_chunks": 0, "n_fonds": 0, "n_dossiers": 0, "n_sessions": n_sessions}
     if "assistant" in state:
         a = _assistant()
         mgr = _archive_mgr()
@@ -288,13 +261,13 @@ def cloud_status():
             "n_chunks": len(a.chunks),
             "n_fonds": len(mgr.fonds),
             "n_dossiers": len(mgr.dossiers),
+            "n_sessions": n_sessions,
         }
     return {
         "service": {
-            "name": "Thai Nguyen Digital Archive Cloud RAG",
+            "name": "NotebookLM Digital Archive Cloud RAG",
             "version": "2.0.0-cloud",
             "stateless_env": os.environ.get("CLOUD_STATELESS_ENV", "").strip() in ("1", "true", "yes"),
-            "notebook_only_ui": _is_notebook_only_ui(),
         },
         "telemetry": get_telemetry().snapshot(),
         "storage": get_cloud_store().status(),
@@ -319,6 +292,7 @@ def cloud_sync_api(req: CloudSyncRequest, request: Request):
         raise HTTPException(400, str(exc)) from exc
     if act == "pull":
         load_state()
+        _chat_store().reload()
         render_png.cache_clear()
     return {"result": res, "storage": get_cloud_store().status()}
 
@@ -480,325 +454,67 @@ def get_doc(doc_id: str, request: Request = None):
     return doc_summary(doc_id) | {"fields": fields, "pages": pages, "suggestions": suggestions(doc_id)}
 
 
-# --- CÁC ENDPOINT QUẢN LÝ LƯU TRỮ (ARCHIVE FONDS & DOSSIERS) ---
+# --- QUẢN LÝ PHIÊN TRÒ CHUYỆN (CHAT SESSIONS) ---
 
-@app.get("/api/archive/tree")
-def archive_tree(request: Request = None):
-    """Lấy cây Phông lưu trữ -> Mục lục -> Danh mục Hồ sơ (ẩn danh sách doc_ids nội bộ khi chưa đăng nhập)."""
-    mgr = _archive_mgr()
-    role = _resolve_request_role(request, None)
-    tree = mgr.get_tree()
-    for f in tree:
-        for d in f.get("dossiers", []):
-            if not mgr.is_access_allowed(d.get("usage_mode"), user_role=role):
-                d["doc_ids"] = []
-    return tree
-
-
-@app.get("/api/archive/fonds")
-def archive_fonds():
-    """Danh sách các Phông lưu trữ."""
-    mgr = _archive_mgr()
-    return [f.to_dict() for f in mgr.fonds.values()]
-
-
-@app.get("/api/archive/dossiers")
-def list_dossiers(title: str = "", file_code: str = "", status: str = "", request: Request = None):
-    """Danh sách tất cả hồ sơ kèm bộ lọc tiêu đề, mã hồ sơ và trạng thái."""
-    mgr = _archive_mgr()
-    role = _resolve_request_role(request, None)
-    items = []
-    for dos in mgr.dossiers.values():
-        if title and title.lower() not in dos.title.lower():
-            continue
-        if file_code and file_code.lower() not in dos.file_code.lower():
-            continue
-        if status and status != "--Chọn trạng thái--" and getattr(dos, "status", "Tạo mới") != status:
-            continue
-        d = dos.to_dict()
-        d["doc_count"] = len(dos.doc_ids)
-        if not mgr.is_access_allowed(dos.usage_mode, user_role=role):
-            d["doc_ids"] = []
-        items.append(d)
-    return items
-
-
-class DossierUpsertRequest(BaseModel):
-    file_code: str = ""
-    catalog_no: str = "01"
-    title: str
-    fond_id: str = "P_UBND_TN"
-    retention_period: str = "Vĩnh viễn"
-    usage_mode: str = "Công khai"
-    start_date: str = ""
-    end_date: str = ""
-    creator_unit: str = ""
-    location: str = "UBND Tỉnh Thái Nguyên / Cơ quan / Kho số 1"
-    status: str = "Tạo mới"
-    doc_ids: list[str] | None = None
-
-
-class DossierUpdateRequest(BaseModel):
-    catalog_no: str | None = None
+class SessionCreateRequest(BaseModel):
     title: str | None = None
-    fond_id: str | None = None
-    retention_period: str | None = None
-    usage_mode: str | None = None
-    start_date: str | None = None
-    end_date: str | None = None
-    creator_unit: str | None = None
-    location: str | None = None
-    status: str | None = None
-    doc_ids: list[str] | None = None
+    selected_doc_ids: list[str] | None = None
 
 
-class DossierImportRequest(BaseModel):
-    rows: list[dict] = []
-    csv_text: str | None = None
+class SessionUpdateRequest(BaseModel):
+    title: str | None = None
+    selected_doc_ids: list[str] | None = None
 
 
-DOSSIER_EXPORT_HEADERS = [
-    "STT",
-    "Mã hồ sơ",
-    "Mục lục số",
-    "Tiêu đề hồ sơ",
-    "Phông lưu trữ",
-    "Đơn vị lập",
-    "Thời gian bắt đầu",
-    "Thời gian kết thúc",
-    "Thời hạn bảo quản",
-    "Chế độ sử dụng",
-    "Số lượng văn bản",
-    "Vị trí lưu trữ",
-    "Trạng thái",
-]
+@app.get("/api/sessions")
+def list_chat_sessions_api():
+    return {"sessions": _chat_store().list_sessions()}
 
 
-@app.post("/api/archive/dossiers")
-def create_dossier_api(req: DossierUpsertRequest, request: Request):
-    """Tạo mới hồ sơ lưu trữ theo chuẩn Thông tư 02/2019/TT-BNV."""
-    _require_auth(request, ("admin", "internal"))
-    mgr = _archive_mgr()
-    try:
-        dos = mgr.create_dossier(req.model_dump())
-    except ValueError as e:
-        raise HTTPException(400, str(e)) from e
-    get_cloud_store().sync_archive_structure(mgr.structure_path)
-    d = dos.to_dict()
-    d["doc_count"] = len(dos.doc_ids)
-    return d
-
-
-@app.put("/api/archive/dossiers/{file_code}")
-def update_dossier_api(file_code: str, req: DossierUpdateRequest, request: Request):
-    """Cập nhật thông tin, vị trí kho hoặc trạng thái duyệt của hồ sơ."""
-    _require_auth(request, ("admin", "internal"))
-    mgr = _archive_mgr()
-    payload = {k: v for k, v in req.model_dump().items() if v is not None}
-    try:
-        dos = mgr.update_dossier(file_code, payload)
-    except KeyError as e:
-        raise HTTPException(404, f"Không tìm thấy hồ sơ có mã {file_code}") from e
-    except ValueError as e:
-        raise HTTPException(400, str(e)) from e
-    get_cloud_store().sync_archive_structure(mgr.structure_path)
-    d = dos.to_dict()
-    d["doc_count"] = len(dos.doc_ids)
-    return d
-
-
-@app.delete("/api/archive/dossiers/{file_code}")
-def delete_dossier_api(file_code: str, request: Request):
-    """Xóa hồ sơ lưu trữ khỏi danh mục quản lý."""
-    _require_auth(request, ("admin", "internal"))
-    mgr = _archive_mgr()
-    if not mgr.delete_dossier(file_code):
-        raise HTTPException(404, f"Không tìm thấy hồ sơ có mã {file_code}")
-    get_cloud_store().sync_archive_structure(mgr.structure_path)
-    return {"deleted": file_code}
-
-
-@app.post("/api/archive/dossiers/import")
-def import_dossiers_api(req: DossierImportRequest, request: Request):
-    """Nhập danh mục hồ sơ hàng loạt từ JSON hoặc nội dung CSV chuẩn UTF-8."""
-    _require_auth(request, ("admin", "internal"))
-    mgr = _archive_mgr()
-    rows = list(req.rows)
-    if req.csv_text:
-        if len(req.csv_text) > 5_000_000:
-            raise HTTPException(400, "Nội dung CSV vượt quá giới hạn cho phép (5 MB).")
-        clean_csv = req.csv_text.lstrip("\ufeff")
-        try:
-            reader = csv.DictReader(io.StringIO(clean_csv))
-            rows.extend(dict(r) for r in reader)
-        except csv.Error as e:
-            raise HTTPException(400, f"Dữ liệu CSV không hợp lệ: {e}") from e
-    if not rows:
-        raise HTTPException(400, "Không có dữ liệu hồ sơ hợp lệ để nhập")
-    if len(rows) > 5000:
-        raise HTTPException(400, "Số lượng dòng nhập vượt quá giới hạn tối đa (5.000 dòng).")
-    try:
-        out = mgr.import_dossiers(rows)
-        get_cloud_store().sync_archive_structure(mgr.structure_path)
-        return out
-    except ValueError as e:
-        raise HTTPException(400, str(e)) from e
-
-
-@app.get("/api/archive/dossiers-export")
-def export_dossiers_csv(fond_id: str = "", status: str = "", q: str = "", file_codes: str = "", request: Request = None):
-    """Xuất danh mục hồ sơ ra file CSV chuẩn UTF-8 BOM mở trực tiếp bằng Excel."""
-    mgr = _archive_mgr()
-    role = _resolve_request_role(request, None)
-    selected_codes = {c.strip() for c in file_codes.split(",") if c.strip()} if file_codes else None
-    q_low = q.strip().lower()
-
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(DOSSIER_EXPORT_HEADERS)
-
-    idx = 0
-    for dos in mgr.dossiers.values():
-        if not mgr.is_access_allowed(dos.usage_mode, user_role=role):
-            continue
-        if selected_codes is not None and dos.file_code not in selected_codes:
-            continue
-        if fond_id and dos.fond_id != fond_id:
-            continue
-        if status and status != "--Chọn trạng thái--" and getattr(dos, "status", "Tạo mới") != status:
-            continue
-        if q_low and q_low not in dos.title.lower() and q_low not in dos.file_code.lower():
-            continue
-        idx += 1
-        row = [
-            idx,
-            dos.file_code,
-            dos.catalog_no,
-            dos.title,
-            dos.fond_name or dos.fond_id,
-            dos.creator_unit,
-            dos.start_date,
-            dos.end_date,
-            dos.retention_period,
-            dos.usage_mode,
-            len(dos.doc_ids),
-            dos.location,
-            dos.status,
-        ]
-        writer.writerow([_safe_csv_cell(v) for v in row])
-
-    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
-    return Response(
-        content=csv_bytes,
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="danh_muc_ho_so_tt02_2019.csv"'},
+@app.post("/api/sessions")
+def create_chat_session_api(req: SessionCreateRequest | None = None):
+    store = _chat_store()
+    sess = store.create_session(
+        title=req.title if req else None,
+        selected_doc_ids=req.selected_doc_ids if req else None,
     )
+    get_cloud_store().sync_chat_sessions(store.path)
+    return sess
 
 
-@app.get("/api/archive/dossiers-template")
-def download_dossiers_template():
-    """Tải tệp mẫu nhập danh mục hồ sơ chuẩn Thông tư 02/2019/TT-BNV (UTF-8 BOM cho Excel)."""
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    headers = [
-        "Mã hồ sơ",
-        "Mục lục số",
-        "Tiêu đề hồ sơ",
-        "Phông lưu trữ",
-        "Đơn vị lập",
-        "Thời gian bắt đầu",
-        "Thời gian kết thúc",
-        "Thời hạn bảo quản",
-        "Chế độ sử dụng",
-        "Vị trí lưu trữ",
-        "Trạng thái",
-    ]
-    writer.writerow(headers)
-    writer.writerow([
-        "TN.2026.P01.02.001",
-        "02",
-        "Hồ sơ hội nghị tổng kết công tác chuyển đổi số tỉnh Thái Nguyên năm 2026",
-        "P_UBND_TN",
-        "Văn phòng UBND tỉnh Thái Nguyên",
-        "01/01/2026",
-        "31/12/2026",
-        "Vĩnh viễn",
-        "Công khai",
-        "UBND Tỉnh Thái Nguyên / Cơ quan / Kho số 1 / Kệ A1",
-        "Tạo mới",
-    ])
-    writer.writerow([
-        "TN.2026.P02.02.002",
-        "02",
-        "Hồ sơ xét duyệt thi đua khen thưởng ngành Giáo dục năm học 2025-2026",
-        "P_SGD_TN",
-        "Sở Giáo dục và Đào tạo tỉnh Thái Nguyên",
-        "15/05/2026",
-        "30/06/2026",
-        "20 năm",
-        "Nội bộ",
-        "Sở GD&ĐT Thái Nguyên / Cơ quan / Kho số 2 / Kệ B3",
-        "Chờ hiệu chỉnh",
-    ])
-    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
-    return Response(
-        content=csv_bytes,
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="mau_nhap_danh_muc_ho_so_tt02_2019.csv"'},
-    )
+@app.get("/api/sessions/{session_id}")
+def get_chat_session_api(session_id: str):
+    sess = _chat_store().get_session(session_id)
+    if sess is None:
+        raise HTTPException(404, "Không tìm thấy phiên trò chuyện")
+    return sess
 
 
-@app.get("/api/archive/dossiers/{file_code}")
-def get_dossier(file_code: str, request: Request = None):
-    """Chi tiết một hồ sơ kèm danh sách văn bản và trạng thái số hóa."""
-    mgr = _archive_mgr()
-    if file_code not in mgr.dossiers:
-        raise HTTPException(404, f"Không tìm thấy hồ sơ có mã {file_code}")
-    dos = mgr.dossiers[file_code]
-    role = _resolve_request_role(request, None)
-    if not mgr.is_access_allowed(dos.usage_mode, user_role=role):
-        return dos.to_dict() | {"documents": [], "access_restricted": True}
-    a = _assistant()
-    docs = [doc_summary(d) for d in dos.doc_ids if d in a.cards]
-    return dos.to_dict() | {"documents": docs}
+@app.patch("/api/sessions/{session_id}")
+def update_chat_session_api(session_id: str, req: SessionUpdateRequest):
+    store = _chat_store()
+    fields = getattr(req, "model_fields_set", set())
+    kwargs: dict = {}
+    if "title" in fields:
+        kwargs["title"] = req.title
+    if "selected_doc_ids" in fields:
+        kwargs["selected_doc_ids"] = req.selected_doc_ids
+    try:
+        sess = store.update_session(session_id, **kwargs)
+    except KeyError as exc:
+        raise HTTPException(404, "Không tìm thấy phiên trò chuyện") from exc
+    get_cloud_store().sync_chat_sessions(store.path)
+    return sess
 
 
-class FacetedSearchRequest(BaseModel):
-    query: str = ""
-    fond_id: str | None = None
-    file_code: str | None = None
-    doc_type: str | None = None
-    year: str | None = None
-    issuer: str | None = None
-    signer: str | None = None
-    retention_period: str | None = None
-    usage_mode: str | None = None
-    user_role: str = "public"
-    search_mode: str = "content"
-    page: int = 1
-    page_size: int = 10
-
-
-@app.post("/api/archive/search")
-def search_archive(req: FacetedSearchRequest, request: Request = None):
-    """Tra cứu đa tiêu chí nghiệp vụ kết hợp toàn văn BM25 và ngữ nghĩa vector e5."""
-    effective_role = _resolve_request_role(request, req.user_role)
-    filters = SearchFilter(
-        query=req.query,
-        fond_id=req.fond_id,
-        file_code=req.file_code,
-        doc_type=req.doc_type,
-        year=req.year,
-        issuer=req.issuer,
-        signer=req.signer,
-        retention_period=req.retention_period,
-        usage_mode=req.usage_mode,
-        user_role=effective_role,
-        search_mode=req.search_mode,
-        page=max(1, req.page),
-        page_size=min(50, max(1, req.page_size)),
-    )
-    return faceted_search(_assistant(), filters, _archive_mgr())
+@app.delete("/api/sessions/{session_id}")
+def delete_chat_session_api(session_id: str):
+    store = _chat_store()
+    if not store.delete_session(session_id):
+        raise HTTPException(404, "Không tìm thấy phiên trò chuyện")
+    get_session_manager().remove(session_id)
+    get_cloud_store().sync_chat_sessions(store.path)
+    return {"deleted": session_id}
 
 
 # --- HỎI ĐÁP VÀ TRỢ LÝ ẢO (CHATBOT & RAG) ---
@@ -831,7 +547,7 @@ def ask(q: str, request: Request = None):
 
 @app.post("/api/ask")
 def ask_post(req: AskRequest, request: Request = None):
-    """Hỏi đáp đa vòng có nhớ ngữ cảnh phiên, dẫn nguồn kép chuẩn Phông-Hồ sơ-Trang."""
+    """Hỏi đáp đa vòng có nhớ ngữ cảnh phiên và lưu lịch sử phiên chat bền vững."""
     q = req.question.strip()[:500]
     if not q:
         raise HTTPException(400, "Câu hỏi rỗng")
@@ -846,7 +562,18 @@ def ask_post(req: AskRequest, request: Request = None):
             raise HTTPException(503, f"Chưa tải mô hình {llm.model_id}")
         generator = llm
 
-    session = get_session_manager().get_or_create(req.session_id)
+    chat_store = _chat_store()
+    persisted = chat_store.get_session(req.session_id) if req.session_id else None
+    if persisted is not None:
+        session = get_session_manager().hydrate(
+            persisted["session_id"],
+            active_doc_id=persisted.get("active_doc_id"),
+            active_file_code=persisted.get("active_file_code"),
+            messages=persisted.get("messages"),
+        )
+    else:
+        session = get_session_manager().get_or_create(req.session_id)
+
     out = handle_archive_query(
         q,
         session=session,
@@ -862,6 +589,17 @@ def ask_post(req: AskRequest, request: Request = None):
     for c in out.get("citations", []):
         if not c.get("label"):
             c["label"] = _assistant().doc_label(c.get("doc_id", ""))
+
+    append_kwargs: dict = {
+        "active_doc_id": session.active_doc_id,
+        "active_file_code": session.active_file_code,
+    }
+    if "doc_ids" in getattr(req, "model_fields_set", set()):
+        append_kwargs["selected_doc_ids"] = req.doc_ids
+    sess_summary = chat_store.append_turn(session.session_id, q, out, **append_kwargs)
+    get_cloud_store().sync_chat_sessions(chat_store.path)
+    out["session_id"] = sess_summary["session_id"]
+    out["session"] = sess_summary
     return out
 
 

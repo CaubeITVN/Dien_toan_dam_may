@@ -172,7 +172,14 @@ class CloudStorageManager:
         """Khôi phục trạng thái bền vững từ Cloud Storage về thư mục làm việc khi khởi động."""
         data_dir = Path(data_dir)
         models_dir = Path(models_dir) if models_dir is not None else (data_dir.parent / "models")
-        restored = {"archive_structure": False, "uploads_files": 0, "ocr_files": 0, "data_files": 0, "model_files": 0}
+        restored = {
+            "archive_structure": False,
+            "chat_sessions": False,
+            "uploads_files": 0,
+            "ocr_files": 0,
+            "data_files": 0,
+            "model_files": 0,
+        }
 
         if self.backend == "ephemeral":
             with self._lock:
@@ -186,6 +193,10 @@ class CloudStorageManager:
                 if vol_state.is_file():
                     _atomic_copy(vol_state, data_dir / "archive_structure.json")
                     restored["archive_structure"] = True
+                vol_chats = self.volume_dir / "state" / "chat_sessions.json"
+                if vol_chats.is_file():
+                    _atomic_copy(vol_chats, data_dir / "chat_sessions.json")
+                    restored["chat_sessions"] = True
                 vol_manifest = self.volume_dir / "data" / "manifest.csv"
                 if vol_manifest.is_file() and not (data_dir / "manifest.csv").is_file():
                     _atomic_copy(vol_manifest, data_dir / "manifest.csv")
@@ -223,6 +234,10 @@ class CloudStorageManager:
                 if snap_state.is_file():
                     _atomic_copy(snap_state, data_dir / "archive_structure.json")
                     restored["archive_structure"] = True
+                snap_chats = snap_dir / "state" / "chat_sessions.json"
+                if snap_chats.is_file():
+                    _atomic_copy(snap_chats, data_dir / "chat_sessions.json")
+                    restored["chat_sessions"] = True
                 snap_manifest = snap_dir / "data" / "manifest.csv"
                 if snap_manifest.is_file() and not (data_dir / "manifest.csv").is_file():
                     _atomic_copy(snap_manifest, data_dir / "manifest.csv")
@@ -277,6 +292,39 @@ class CloudStorageManager:
                 self._do_sync_archive_structure(Path(structure_path))
             except Exception as exc:
                 self._record_event("sync_state", "state/archive_structure.json", "error", str(exc))
+
+        self._submit(_run, background=background)
+        return {"synced": True, "backend": self.backend, "background": background and self.backend == "hf_dataset"}
+
+    def _do_sync_chat_sessions(self, chat_path: Path) -> None:
+        if not chat_path.is_file():
+            return
+        if self.backend == "local_volume" and self.volume_dir is not None:
+            _atomic_copy(chat_path, self.volume_dir / "state" / "chat_sessions.json")
+            self._record_event("sync_chats", "state/chat_sessions.json", "ok", "Đồng bộ lịch sử phiên chat")
+            return
+        if self.backend == "hf_dataset":
+            self._ensure_hf_repo()
+            api = self._get_hf_api()
+            api.upload_file(
+                path_or_fileobj=str(chat_path),
+                path_in_repo="state/chat_sessions.json",
+                repo_id=self.hf_repo,
+                repo_type="dataset",
+                commit_message="Sync chat_sessions.json from Cloud Runtime",
+            )
+            self._record_event("sync_chats", "state/chat_sessions.json", "ok", "Đã đẩy phiên chat lên Dataset")
+
+    def sync_chat_sessions(self, chat_path: Path, background: bool = True) -> dict[str, Any]:
+        """Đồng bộ tệp lịch sử phiên chat lên kho lưu trữ bền vững."""
+        if not self.durable:
+            return {"synced": False, "backend": self.backend}
+
+        def _run():
+            try:
+                self._do_sync_chat_sessions(Path(chat_path))
+            except Exception as exc:
+                self._record_event("sync_chats", "state/chat_sessions.json", "error", str(exc))
 
         self._submit(_run, background=background)
         return {"synced": True, "backend": self.backend, "background": background and self.backend == "hf_dataset"}
@@ -416,6 +464,10 @@ class CloudStorageManager:
         struct_path = data_dir / "archive_structure.json"
         if struct_path.is_file():
             self._do_sync_archive_structure(struct_path)
+
+        chat_path = data_dir / "chat_sessions.json"
+        if chat_path.is_file():
+            self._do_sync_chat_sessions(chat_path)
 
         up_root = data_dir / "uploads"
         ocr_root = data_dir / "ocr"

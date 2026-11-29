@@ -199,8 +199,7 @@
     <span>☁️ Bảng điều khiển Hạ tầng &amp; Vận hành Đám mây — Hệ thống Lưu trữ Số hóa RAG</span>
   </div>
   <div class="nav-actions">
-    <a class="btn hide-when-notebook-only" href="/">🏛️ Cổng Quản lý Lưu trữ</a>
-    <a class="btn" id="navNotebookBtn" href="/notebooklm">📑 Giao diện NotebookLM</a>
+    <a class="btn" id="navNotebookBtn" href="/">💬 Giao diện Chat NotebookLM</a>
     <button class="btn" id="cloudAuthBtn" type="button" onclick="handleCloudAuth()">🔐 Đăng nhập Admin</button>
     <button class="btn" onclick="loadCloudStatus()">🔄 Làm mới ngay</button>
   </div>
@@ -249,7 +248,7 @@
     <div class="arch-flow">
       <div class="arch-node">
         <strong>Tầng 1 · Truy cập HTTPS &amp; Giao diện</strong>
-        <span id="archTier1Desc">Cổng Quản lý Lưu trữ (/), Không gian nghiên cứu RAG (/notebooklm) và Giám sát (/cloud).</span>
+        <span id="archTier1Desc">Không gian Chat RAG NotebookLM có lưu phiên (/) và Bảng giám sát Hạ tầng (/cloud).</span>
       </div>
       <div class="arch-node">
         <strong>Tầng 2 · Compute Container Phi Trạng thái</strong>
@@ -408,14 +407,6 @@ async function loadCloudStatus() {
 
 let _cloudUser = null;
 
-function applyNotebookOnlyCloudNav() {
-  if (!window.__NOTEBOOK_ONLY_UI) return;
-  const nb = document.getElementById("navNotebookBtn");
-  if (nb) nb.setAttribute("href", "/");
-  const desc = document.getElementById("archTier1Desc");
-  if (desc) desc.textContent = "Không gian Hỏi đáp RAG NotebookLM (/) và Bảng giám sát Hạ tầng (/cloud).";
-}
-
 function updateCloudAuthBtn() {
   const btn = document.getElementById("cloudAuthBtn");
   if (!btn) return;
@@ -524,7 +515,6 @@ async function triggerCloudSync(action) {
   }
 }
 
-applyNotebookOnlyCloudNav();
 refreshCloudAuth();
 loadCloudStatus();
 setInterval(loadCloudStatus, 10000);

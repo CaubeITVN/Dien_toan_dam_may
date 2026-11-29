@@ -9,6 +9,7 @@ venv/
 tmp_*
 *.log
 cloud_volume/
+data/chat_sessions.json
 data/uploads/up_*
 data/summaries/
 models/*.pt

@@ -21,12 +21,10 @@ def _classify_route(path: str) -> str:
     p = path or "/"
     if p.startswith("/api/ask"):
         return "ask_rag"
-    if p.startswith("/api/archive/search"):
-        return "archive_search"
+    if p.startswith("/api/sessions"):
+        return "chat_sessions"
     if p.startswith("/api/upload"):
         return "upload_ocr"
-    if p.startswith("/api/archive/"):
-        return "archive_crud"
     if p.startswith("/api/page/") or p.endswith("/pdf") or p.startswith("/api/pdf/"):
         return "pdf_render"
     if p in ("/healthz", "/readyz", "/cloud") or p.startswith("/api/cloud/"):

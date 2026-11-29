@@ -23,6 +23,7 @@ __pycache__
 tmp_*
 *.log
 cloud_volume
+data/chat_sessions.json
 data/uploads/up_*
 models/*.pt
 models/*.pth

@@ -19,7 +19,6 @@
   },
   "containerEnv": {
     "PORT": "7860",
-    "NOTEBOOK_ONLY_UI": "1",
     "CLOUD_STATELESS_ENV": "1",
     "ASYNC_STARTUP": "1",
     "DENSE": "0",

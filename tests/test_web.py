@@ -6,6 +6,8 @@ import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
+from src.archive_qa import get_session_manager
+from src.chat_store import ChatSessionStore
 from src.qa import Assistant
 from tests.fixtures import pages_of, sample_pages
 from web import app as web_app
@@ -25,12 +27,18 @@ def client(tmp_path, monkeypatch):
     make_pdf(pdf, 2)
     monkeypatch.setattr(web_app, "UPLOAD_DIR", tmp_path / "uploads")
     monkeypatch.setattr(web_app, "OCR_DIR", tmp_path / "ocr")
+    get_session_manager().sessions.clear()
     web_app.state.clear()
-    web_app.state.update(assistant=Assistant([p for p in sample_pages() if p["doc_id"] == "qd_125"]),
-                         paths={"qd_125": pdf}, meta={"qd_125": {"group": "test", "split": "dev"}})
+    web_app.state.update(
+        assistant=Assistant([p for p in sample_pages() if p["doc_id"] == "qd_125"]),
+        paths={"qd_125": pdf},
+        meta={"qd_125": {"group": "test", "split": "dev"}},
+        chat_store=ChatSessionStore(tmp_path / "chat_sessions.json"),
+    )
     web_app.render_png.cache_clear()
     with TestClient(web_app.app) as c:
         yield c
+    get_session_manager().sessions.clear()
     web_app.state.clear()
 
 
@@ -173,74 +181,54 @@ def test_conversational_chatbot_endpoints(client):
     assert "Phông" in d_stats["text"]
 
 
-def test_dossier_crud_import_and_excel_csv_export(client, admin_headers):
-    from src.archive import ArchiveManager
-    # Cô lập ArchiveManager mới cho test CRUD
-    web_app.state["archive_mgr"] = ArchiveManager()
-
-    # Chưa đăng nhập không thể ghi cấu hình LLM hay tạo hồ sơ
+def test_chat_sessions_crud_persistence_and_archive_routes_removed(client):
+    # Cổng lưu trữ cũ đã bị xóa
+    assert client.get("/api/archive/tree").status_code == 404
+    assert client.get("/api/archive/dossiers").status_code == 404
+    assert client.post("/api/archive/search", json={"query": "chuyển đổi số"}).status_code == 404
     assert client.post("/api/llm/config", json={"provider": "openrouter"}).status_code == 401
-    assert client.post(
-        "/api/archive/dossiers",
-        json={"file_code": "TN.2026.UNAUTH.001", "title": "Không hợp lệ"},
-    ).status_code == 401
 
-    r_create = client.post(
-        "/api/archive/dossiers",
-        headers=admin_headers,
-        json={
-            "file_code": "TN.2026.TEST.001",
-            "title": "Hồ sơ kiểm thử tạo mới từ giao diện",
-            "fond_id": "P_UBND_TN",
-            "retention_period": "50 năm",
-            "usage_mode": "Công khai",
-            "status": "Tạo mới",
-        },
-    )
-    assert r_create.status_code == 200
-    created = r_create.json()
-    assert created["file_code"] == "TN.2026.TEST.001"
-    assert created["simulated"] is True
+    # Tạo phiên chat mới
+    r_new = client.post("/api/sessions", json={"selected_doc_ids": ["qd_125"]})
+    assert r_new.status_code == 200
+    sess = r_new.json()
+    sid = sess["session_id"]
+    assert sess["selected_doc_ids"] == ["qd_125"]
+    assert any(s["session_id"] == sid for s in client.get("/api/sessions").json()["sessions"])
 
-    r_upd = client.put(
-        "/api/archive/dossiers/TN.2026.TEST.001",
-        headers=admin_headers,
-        json={"status": "Đã duyệt", "location": "Kho số 2 / Kệ A"},
-    )
+    # Hỏi đáp trong phiên -> tự động đặt tiêu đề & lưu 2 tin nhắn (user + bot)
+    q1 = "Quyết định 125/QĐ-SGDĐT quy định nội dung gì?"
+    r_ask1 = client.post("/api/ask", json={"question": q1, "session_id": sid, "doc_ids": ["qd_125"]})
+    assert r_ask1.status_code == 200
+    ans1 = r_ask1.json()
+    assert ans1["status"] == "answered"
+    assert ans1["session"]["session_id"] == sid
+    assert ans1["session"]["message_count"] == 2
+    assert "Quyết định 125" in ans1["session"]["title"]
+
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert len(detail["messages"]) == 2
+    assert detail["messages"][0]["role"] == "user"
+    assert detail["messages"][1]["role"] == "bot"
+    assert detail["messages"][1]["answer"]["citations"]
+
+    # Đổi tên phiên chat
+    r_upd = client.patch(f"/api/sessions/{sid}", json={"title": "Tra cứu Quyết định 125", "selected_doc_ids": ["qd_125"]})
     assert r_upd.status_code == 200
-    assert r_upd.json()["status"] == "Đã duyệt"
-    assert r_upd.json()["location"] == "Kho số 2 / Kệ A"
+    assert r_upd.json()["title"] == "Tra cứu Quyết định 125"
 
-    r_tpl = client.get("/api/archive/dossiers-template")
-    assert r_tpl.status_code == 200
-    assert r_tpl.content.startswith(b"\xef\xbb\xbf")
-    assert "Mã hồ sơ" in r_tpl.content.decode("utf-8-sig")
+    # Mô phỏng container mất bộ nhớ RAM của SessionManager -> hydrate từ chat_store khi hỏi nối tiếp
+    get_session_manager().sessions.clear()
+    r_ask2 = client.post("/api/ask", json={"question": "Ai ký?", "session_id": sid})
+    assert r_ask2.status_code == 200
+    ans2 = r_ask2.json()
+    assert ans2["status"] == "answered"
+    assert ans2["citations"][0]["doc_id"] == "qd_125"
+    assert ans2["session"]["message_count"] == 4
+    assert ans2["session"]["title"] == "Tra cứu Quyết định 125"
 
-    r_exp = client.get("/api/archive/dossiers-export", params={"file_codes": "TN.2026.TEST.001"})
-    assert r_exp.status_code == 200
-    assert r_exp.content.startswith(b"\xef\xbb\xbf")
-    csv_text = r_exp.content.decode("utf-8-sig")
-    assert "TN.2026.TEST.001" in csv_text
-    assert "Đã duyệt" in csv_text
-
-    r_imp = client.post(
-        "/api/archive/dossiers/import",
-        headers=admin_headers,
-        json={
-            "rows": [
-                {
-                    "Mã hồ sơ": "TN.2026.IMP.002",
-                    "Tiêu đề hồ sơ": "Hồ sơ nhập từ Excel CSV mẫu",
-                    "Phông lưu trữ": "P_SGD_TN",
-                    "Trạng thái": "Chờ hiệu chỉnh",
-                }
-            ]
-        },
-    )
-    assert r_imp.status_code == 200
-    assert r_imp.json()["imported"] == 1
-
-    r_del = client.delete("/api/archive/dossiers/TN.2026.TEST.001", headers=admin_headers)
+    # Xóa phiên chat
+    r_del = client.delete(f"/api/sessions/{sid}")
     assert r_del.status_code == 200
-    assert r_del.json()["deleted"] == "TN.2026.TEST.001"
-    assert client.get("/api/archive/dossiers/TN.2026.TEST.001").status_code == 404
+    assert r_del.json()["deleted"] == sid
+    assert client.get(f"/api/sessions/{sid}").status_code == 404

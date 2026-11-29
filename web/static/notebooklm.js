@@ -5,7 +5,7 @@ const DEFAULT_SUGGEST = [
   {tag: "Trích xuất siêu dữ liệu", q: "Ai ký Nghị định 385/2026/NĐ-CP?"},
   {tag: "Tổng hợp nhiều văn bản", q: "Những văn bản nào nói về chuyển đổi số?"},
   {tag: "Tóm tắt có dẫn nguồn", q: "Tóm tắt công văn 10790/VPCP-CN"},
-  {tag: "Tương tác & Thống kê kho", q: "Thống kê kho lưu trữ hiện có gì?"},
+  {tag: "Nghiệp vụ số hóa", q: "Quy trình nộp lưu tài liệu điện tử và số hóa thực hiện như thế nào?"},
   {tag: "Kiểm tra Cổng từ chối (Câu bẫy)", q: "Thủ đô của nước Pháp là gì?", trap: true},
 ];
 const $ = (id) => document.getElementById(id);
@@ -13,7 +13,20 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem("tlvb." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem("tlvb." + k, JSON.stringify(v)); } catch { /* bỏ qua */ } },
 };
-const S = { docs: [], selected: new Set(), messages: [], viewer: null, busy: false, llm: null, user: null, sessionId: "nb_" + Math.random().toString(36).slice(2, 10) };
+const S = {
+  docs: [],
+  selected: new Set(),
+  sessions: [],
+  sessionId: null,
+  sessionTitle: "Cuộc trò chuyện mới",
+  sessionPersisted: false,
+  sidebarTab: store.get("sidebarTab", "chats"),
+  messages: [],
+  viewer: null,
+  busy: false,
+  llm: null,
+  user: null,
+};
 
 function authHeaders(extra = {}) {
   let tok = "";
@@ -75,6 +88,7 @@ const ICONS = {
   chevronRight: ["M9 18l6-6-6-6"],
   upload: ["M12 16V4M7 9l5-5 5 5", "M4 16v4h16v-4"],
   scissors: ["M6 6a3 3 0 1 0 0 .01M6 18a3 3 0 1 0 0 .01", "M8.1 8.1L20 20M8.1 15.9L20 4"],
+  edit: ["M12 20h9", "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"],
 };
 function svgIcon(name, size = 15) {
   const s = document.createElementNS(SVG_NS, "svg");
@@ -368,7 +382,11 @@ async function deleteUpload(d) {
     await Promise.all([loadDocs(), loadStatus()]);
   } catch (e) { alert("Không xóa được: " + e.message); }
 }
-function saveSel() { store.set("selected", [...S.selected]); updateSelInfo(); }
+function saveSel() {
+  store.set("selected", [...S.selected]);
+  updateSelInfo();
+  scheduleSyncSessionSources();
+}
 function updateSelInfo() {
   const n = S.selected.size, total = S.docs.length;
   $("srcCount").textContent = `${n}/${total}`;
@@ -793,6 +811,211 @@ function renderBot(m) {
 
 let pendingQuestionAfterConfig = null;
 let pendingRetryPair = null;
+let syncSourcesTimer = null;
+
+function setSidebarTab(which) {
+  const tab = which === "sources" ? "sources" : "chats";
+  S.sidebarTab = tab;
+  store.set("sidebarTab", tab);
+  const cBtn = $("tabSideChats"), sBtn = $("tabSideSources");
+  if (cBtn) { cBtn.classList.toggle("active", tab === "chats"); cBtn.setAttribute("aria-selected", String(tab === "chats")); }
+  if (sBtn) { sBtn.classList.toggle("active", tab === "sources"); sBtn.setAttribute("aria-selected", String(tab === "sources")); }
+  if ($("paneChats")) $("paneChats").classList.toggle("hidden", tab !== "chats");
+  if ($("paneSources")) $("paneSources").classList.toggle("hidden", tab !== "sources");
+}
+if ($("tabSideChats")) $("tabSideChats").onclick = () => setSidebarTab("chats");
+if ($("tabSideSources")) $("tabSideSources").onclick = () => setSidebarTab("sources");
+
+function updateSessionHeader(badgeText = null) {
+  const titleEl = $("activeSessionTitle");
+  if (titleEl) titleEl.textContent = S.sessionTitle || "Cuộc trò chuyện mới";
+  const badge = $("saveStateBadge");
+  if (badge && badgeText != null) {
+    badge.textContent = badgeText;
+    badge.classList.toggle("saving", /Đang/.test(badgeText));
+  }
+}
+
+function renderSessions() {
+  const list = $("sessionList");
+  if (!list) return;
+  const f = ($("chatFilter")?.value || "").trim().toLowerCase();
+  if ($("chatCountBadge")) $("chatCountBadge").textContent = String(S.sessions.length);
+  const items = S.sessions.filter(s => {
+    if (!f) return true;
+    return `${s.title || ""} ${s.preview || ""}`.toLowerCase().includes(f);
+  });
+  list.replaceChildren();
+  if (!items.length) {
+    list.append(el("li", {class: "session-empty"},
+      S.sessions.length
+        ? "Không tìm thấy phiên chat phù hợp."
+        : "Chưa có phiên chat nào được lưu. Đặt câu hỏi để tự động lưu phiên lên máy chủ và đám mây."));
+    return;
+  }
+  for (const item of items) {
+    const isAct = item.session_id === S.sessionId;
+    const nTurns = Math.floor((item.message_count || 0) / 2);
+    const metaTxt = `${fmtTime(item.updated_at || item.created_at)} · ${nTurns > 0 ? `${nTurns} lượt` : "Phiên trống"}`;
+    list.append(el("li", {class: "session-item" + (isAct ? " active" : "")},
+      el("button", {class: "session-main", type: "button", onclick: () => openSession(item.session_id), title: item.title || "Cuộc trò chuyện"},
+        el("div", {class: "session-title"}, item.title || "Cuộc trò chuyện mới"),
+        item.preview ? el("div", {class: "session-preview"}, item.preview) : null,
+        el("div", {class: "session-meta"}, metaTxt)
+      ),
+      el("div", {class: "session-actions"},
+        el("button", {class: "icon-btn", type: "button", title: "Đổi tên phiên chat", "aria-label": "Đổi tên",
+          onclick: (e) => { e.stopPropagation(); renameSession(item.session_id, item.title); }}, svgIcon("edit", 13)),
+        el("button", {class: "icon-btn del", type: "button", title: "Xóa phiên chat", "aria-label": "Xóa phiên",
+          onclick: (e) => { e.stopPropagation(); deleteSession(item.session_id); }}, svgIcon("trash", 13))
+      )
+    ));
+  }
+}
+
+async function loadSessions() {
+  try {
+    const res = await api("/api/sessions");
+    S.sessions = Array.isArray(res.sessions) ? res.sessions : [];
+    store.set("sessionsCache", S.sessions);
+  } catch {
+    S.sessions = store.get("sessionsCache", []) || [];
+  }
+  renderSessions();
+}
+
+function applySessionSelectedDocs(selIds) {
+  if (!S.docs.length) return;
+  const available = new Set(S.docs.map(d => d.doc_id));
+  if (selIds === null) {
+    S.selected = new Set(available);
+  } else if (Array.isArray(selIds)) {
+    S.selected = new Set(selIds.filter(id => available.has(id)));
+  } else {
+    return;
+  }
+  store.set("selected", [...S.selected]);
+  renderSources();
+}
+
+async function openSession(sessionId) {
+  if (!sessionId) return;
+  try {
+    const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}`);
+    S.sessionId = data.session_id;
+    S.sessionTitle = data.title || "Cuộc trò chuyện mới";
+    S.sessionPersisted = true;
+    S.messages = Array.isArray(data.messages) ? data.messages : [];
+    store.set("activeSessionId", S.sessionId);
+    if ("selected_doc_ids" in data) applySessionSelectedDocs(data.selected_doc_ids);
+    updateSessionHeader("☁️ Đã lưu");
+    renderSessions();
+    renderChat();
+    if (innerWidth <= 760) setMobile("chat");
+  } catch (e) {
+    if (e.status === 404) {
+      S.sessions = S.sessions.filter(s => s.session_id !== sessionId);
+      renderSessions();
+    }
+  }
+}
+
+async function createNewSession(switchToChat = true) {
+  const all = S.selected.size === S.docs.length;
+  updateSessionHeader("Đang tạo…");
+  try {
+    const sess = await api("/api/sessions", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({selected_doc_ids: all ? null : [...S.selected]}),
+    });
+    S.sessionId = sess.session_id;
+    S.sessionTitle = sess.title || "Cuộc trò chuyện mới";
+    S.sessionPersisted = true;
+    S.messages = [];
+    store.set("activeSessionId", S.sessionId);
+    updateSessionHeader("☁️ Đã lưu");
+    await loadSessions();
+    renderChat();
+    if (switchToChat && innerWidth <= 760) setMobile("chat");
+    $("q")?.focus();
+  } catch (e) {
+    updateSessionHeader("☁️ Sẵn sàng");
+    alert("Không tạo được phiên mới: " + e.message);
+  }
+}
+
+async function renameSession(sessionId, currentTitle) {
+  const targetId = sessionId || S.sessionId;
+  if (!targetId || (targetId === S.sessionId && !S.sessionPersisted)) {
+    alert("Hãy gửi ít nhất một câu hỏi hoặc tạo phiên mới trước khi đổi tên.");
+    return;
+  }
+  const next = window.prompt("Nhập tên mới cho phiên trò chuyện:", currentTitle || S.sessionTitle || "");
+  if (!next || !next.trim()) return;
+  try {
+    const upd = await api(`/api/sessions/${encodeURIComponent(targetId)}`, {
+      method: "PATCH",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({title: next.trim()}),
+    });
+    if (targetId === S.sessionId) {
+      S.sessionTitle = upd.title || next.trim();
+      updateSessionHeader("☁️ Đã lưu");
+    }
+    await loadSessions();
+  } catch (e) {
+    alert("Không đổi tên được: " + e.message);
+  }
+}
+
+async function deleteSession(sessionId) {
+  if (!sessionId) return;
+  if (!confirm("Xóa phiên trò chuyện này khỏi máy chủ và đám mây?")) return;
+  try {
+    await api(`/api/sessions/${encodeURIComponent(sessionId)}`, {method: "DELETE"});
+  } catch (e) {
+    if (e.status !== 404) {
+      alert("Không xóa được phiên chat: " + e.message);
+      return;
+    }
+  }
+  S.sessions = S.sessions.filter(s => s.session_id !== sessionId);
+  if (S.sessionId === sessionId) {
+    if (S.sessions.length > 0) {
+      await openSession(S.sessions[0].session_id);
+      return;
+    }
+    S.sessionId = null;
+    S.sessionTitle = "Cuộc trò chuyện mới";
+    S.sessionPersisted = false;
+    S.messages = [];
+    store.set("activeSessionId", null);
+    updateSessionHeader("☁️ Sẵn sàng");
+    renderChat();
+  }
+  renderSessions();
+}
+
+function scheduleSyncSessionSources() {
+  if (!S.sessionPersisted || !S.sessionId) return;
+  clearTimeout(syncSourcesTimer);
+  syncSourcesTimer = setTimeout(async () => {
+    const all = S.selected.size === S.docs.length;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(S.sessionId)}`, {
+        method: "PATCH",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({selected_doc_ids: all ? null : [...S.selected]}),
+      });
+    } catch { /* bỏ qua lỗi nền */ }
+  }, 400);
+}
+
+if ($("chatFilter")) $("chatFilter").oninput = renderSessions;
+if ($("newChatBtn")) $("newChatBtn").onclick = () => createNewSession(true);
+if ($("newChatHeaderBtn")) $("newChatHeaderBtn").onclick = () => createNewSession(true);
+if ($("renameSessionBtn")) $("renameSessionBtn").onclick = () => renameSession(S.sessionId, S.sessionTitle);
 
 async function send(text) {
   const q = (text ?? $("q").value).trim();
@@ -805,6 +1028,7 @@ async function send(text) {
     return;
   }
   $("q").value = ""; autoGrow(); S.busy = true; updateSend();
+  updateSessionHeader("Đang lưu…");
   const userMsg = {role: "user", text: q};
   const pending = {role: "bot", pending: true, useLlm};
   S.messages.push(userMsg, pending); renderChat();
@@ -813,12 +1037,23 @@ async function send(text) {
     const all = S.selected.size === S.docs.length;
     pending.answer = await api("/api/ask", {method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({question: q, doc_ids: all ? null : [...S.selected], use_llm: useLlm, session_id: S.sessionId})});
+    if (pending.answer?.session) {
+      S.sessionId = pending.answer.session.session_id;
+      S.sessionTitle = pending.answer.session.title || S.sessionTitle;
+      S.sessionPersisted = true;
+      store.set("activeSessionId", S.sessionId);
+      updateSessionHeader("☁️ Đã lưu");
+      loadSessions().catch(() => {});
+    } else {
+      updateSessionHeader(S.sessionPersisted ? "☁️ Đã lưu" : "☁️ Sẵn sàng");
+    }
     const c = (pending.answer.citations || [])[0];
     if (pending.answer.status === "answered" && c && !String(c.doc_id || "").startsWith("GUIDE_") && innerWidth > 1180) {
       openSource(c.doc_id, c.page_no, c.start, c.end, "page", c.text, 1);
     }
   } catch (e) {
     pending.error = e.message;
+    updateSessionHeader(S.sessionPersisted ? "☁️ Đã lưu" : "☁️ Sẵn sàng");
     if (/OPENROUTER_API_KEY/i.test(e.message)) {
       pendingQuestionAfterConfig = q;
       pendingRetryPair = [userMsg, pending];
@@ -839,7 +1074,16 @@ autoGrow();
 $("q").addEventListener("input", () => { autoGrow(); updateSend(); });
 $("q").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
 $("sendBtn").onclick = () => send();
-$("clearBtn").onclick = () => { S.messages = []; S.sessionId = "nb_" + Math.random().toString(36).slice(2, 10); renderChat(); };
+$("clearBtn").onclick = () => {
+  if (S.sessionPersisted && S.sessionId) {
+    deleteSession(S.sessionId);
+  } else {
+    S.messages = [];
+    S.sessionTitle = "Cuộc trò chuyện mới";
+    updateSessionHeader("☁️ Sẵn sàng");
+    renderChat();
+  }
+};
 
 /* ---------- LLM & OpenRouter Config ---------- */
 function setLlmModalMsg(msg = "", isInfo = false) {
@@ -1119,7 +1363,14 @@ $("mtSources").onclick = () => setMobile("sources");
 $("mtChat").onclick = () => setMobile("chat");
 $("mtViewer").onclick = () => setMobile("viewer");
 
+setSidebarTab(S.sidebarTab === "sources" ? "sources" : "chats");
+updateSessionHeader("☁️ Sẵn sàng");
 renderChat();
 refreshAuth()
-  .then(() => Promise.all([loadStatus(), loadDocs(), refreshLlm()]))
+  .then(() => Promise.all([loadStatus(), loadDocs(), refreshLlm(), loadSessions()]))
+  .then(() => {
+    const savedId = store.get("activeSessionId", null);
+    const target = (savedId && S.sessions.find(s => s.session_id === savedId)) || S.sessions[0];
+    if (target) return openSession(target.session_id);
+  })
   .catch(e => { $("stat").textContent = "Lỗi nạp: " + e.message; });

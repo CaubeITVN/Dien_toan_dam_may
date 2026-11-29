@@ -6,6 +6,7 @@ import shutil
 import pymupdf
 
 from src.archive import ArchiveManager
+from src.chat_store import ChatSessionStore
 from src.cloud_store import CloudStorageManager
 from src.uploads import save_upload
 
@@ -137,3 +138,75 @@ def test_hf_dataset_mode_with_mocked_hub(tmp_path):
     assert fetched is not None and fetched.is_file()
     assert store.status()["lazy_fetches"] == 1
     assert any(c[0] == "create_repo" and c[1]["private"] is True for c in calls)
+
+
+def test_chat_sessions_persist_across_container_wipe_and_hf_sync(tmp_path):
+    volume_dir = tmp_path / "cloud_volume"
+    data_a = tmp_path / "c_a" / "data"
+    models_a = tmp_path / "c_a" / "models"
+    data_a.mkdir(parents=True)
+    models_a.mkdir(parents=True)
+
+    chat_a = ChatSessionStore(data_a / "chat_sessions.json")
+    summary = chat_a.append_turn(
+        "chat_demo01",
+        "Nội dung chính của quyết định?",
+        {"status": "answered", "kind": "llm", "text": "Ban hành quy chế lưu trữ. [1]", "citations": [{"doc_id": "qd_01", "page_no": 1}]},
+        selected_doc_ids=["qd_01"],
+        active_doc_id="qd_01",
+    )
+    assert summary["session_id"] == "chat_demo01"
+    assert summary["message_count"] == 2
+
+    store_a = CloudStorageManager(volume_dir=volume_dir)
+    sync_res = store_a.sync_chat_sessions(chat_a.path, background=False)
+    assert sync_res["synced"] is True
+    assert (volume_dir / "state" / "chat_sessions.json").is_file()
+
+    # Khôi phục sang container mới tinh
+    data_b = tmp_path / "c_b" / "data"
+    models_b = tmp_path / "c_b" / "models"
+    data_b.mkdir(parents=True)
+    models_b.mkdir(parents=True)
+
+    store_b = CloudStorageManager(volume_dir=volume_dir)
+    boot = store_b.bootstrap_on_startup(data_b, models_b)
+    assert boot["restored"]["chat_sessions"] is True
+
+    chat_b = ChatSessionStore(data_b / "chat_sessions.json")
+    loaded = chat_b.get_session("chat_demo01")
+    assert loaded is not None
+    assert loaded["active_doc_id"] == "qd_01"
+    assert len(loaded["messages"]) == 2
+
+    # Kiểm chứng đồng bộ lên Mock HF Dataset
+    remote_repo_dir = tmp_path / "mock_hf_chats"
+
+    class FakeHfApi:
+        def __init__(self, token=None):
+            self.token = token
+
+        def create_repo(self, **kwargs):
+            pass
+
+        def upload_file(self, **kwargs):
+            dst = remote_repo_dir / kwargs["path_in_repo"]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(kwargs["path_or_fileobj"], dst)
+
+    hf_store = CloudStorageManager(
+        hf_repo="tester/tra-cuu-luu-tru-so-storage",
+        hf_token="hf_dummy_token",
+        hf_api_factory=FakeHfApi,
+        snapshot_download_fn=lambda **kwargs: str(remote_repo_dir),
+    )
+    hf_store.sync_chat_sessions(chat_a.path, background=False)
+    assert (remote_repo_dir / "state" / "chat_sessions.json").is_file()
+
+    data_c = tmp_path / "c_c" / "data"
+    models_c = tmp_path / "c_c" / "models"
+    data_c.mkdir(parents=True)
+    models_c.mkdir(parents=True)
+    hf_boot = hf_store.bootstrap_on_startup(data_c, models_c)
+    assert hf_boot["restored"]["chat_sessions"] is True
+    assert ChatSessionStore(data_c / "chat_sessions.json").get_session("chat_demo01") is not None

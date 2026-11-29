@@ -19,9 +19,15 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from src.archive import ArchiveManager, get_archive_manager, is_access_allowed
-from src.archive_search import extract_year
 from src.qa import _DOC_REF, _SUMMARY_INTENT, Answer, Assistant, detect_field
 from src.text import normalize_text, remove_diacritics
+
+
+def extract_year(date_str: str | None) -> str | None:
+    if not date_str:
+        return None
+    m = re.search(r"\b(19\d{2}|20\d{2})\b", date_str)
+    return m.group(1) if m else None
 
 # Tri thức nghiệp vụ Lưu trữ tỉnh Thái Nguyên (Chuẩn hóa từ Sở Nội vụ & Thông tư 02/2019/TT-BNV)
 THAI_NGUYEN_ARCHIVE_KNOWLEDGE = {
@@ -111,6 +117,44 @@ class SessionManager:
             self._cleanup_unlocked(now)
             sess = ChatSession(session_id=s_id, last_seen=now)
             self.sessions[s_id] = sess
+            return sess
+
+    def remove(self, session_id: str) -> None:
+        s_id = (session_id or "").strip()[:120]
+        if not s_id:
+            return
+        with self._lock:
+            self.sessions.pop(s_id, None)
+
+    def hydrate(
+        self,
+        session_id: str,
+        *,
+        active_doc_id: str | None = None,
+        active_file_code: str | None = None,
+        messages: list[dict] | None = None,
+    ) -> ChatSession:
+        with self._lock:
+            sess = self.get_or_create(session_id)
+            if not sess.messages and messages:
+                for item in messages[-30:]:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_role = str(item.get("role") or "").strip().lower()
+                    if raw_role == "user":
+                        txt = str(item.get("text") or item.get("content") or "")
+                        if txt:
+                            sess.messages.append(ChatMessage(role="user", content=txt))
+                    elif raw_role in ("bot", "assistant"):
+                        ans = item.get("answer") if isinstance(item.get("answer"), dict) else {}
+                        txt = str(ans.get("text") or item.get("content") or "")
+                        cites = ans.get("citations") if isinstance(ans.get("citations"), list) else []
+                        kind = str(ans.get("kind") or item.get("kind") or "text")
+                        sess.messages.append(ChatMessage(role="assistant", content=txt, citations=cites, kind=kind))
+            if active_doc_id and not sess.active_doc_id:
+                sess.active_doc_id = active_doc_id
+            if active_file_code and not sess.active_file_code:
+                sess.active_file_code = active_file_code
             return sess
 
 
