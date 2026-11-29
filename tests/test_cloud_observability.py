@@ -112,6 +112,8 @@ def test_notebooklm_is_primary_ui_and_archive_portal_removed(cloud_client):
     assert 'id="sessionList"' in r_root.text
     assert 'id="newChatBtn"' in r_root.text
     assert 'id="btnQuickAuth"' in r_root.text
+    assert 'id="newChatHeaderBtn"' not in r_root.text
+    assert "🔐" not in r_root.text
     assert "Cổng Lưu trữ Thái Nguyên" not in r_root.text
 
     r_cloud = cloud_client.get("/cloud")

@@ -232,3 +232,36 @@ def test_chat_sessions_crud_persistence_and_archive_routes_removed(client):
     assert r_del.status_code == 200
     assert r_del.json()["deleted"] == sid
     assert client.get(f"/api/sessions/{sid}").status_code == 404
+
+
+def test_guest_chat_and_session_limits_vs_authenticated_unlimited(client, admin_headers):
+    # Khách ban đầu: còn 5/5 lượt tạo phiên mới
+    st0 = client.get("/api/sessions").json()["quota"]
+    assert st0["unlimited"] is False
+    assert st0["max_turns_per_session"] == 3
+    assert st0["max_session_creates"] == 5
+    assert st0["remaining_session_creates"] == 5
+
+    # Tạo phiên 1 -> hỏi tối đa 3 câu, câu thứ 4 bị chặn 403
+    s1 = client.post("/api/sessions", json={"selected_doc_ids": ["qd_125"]}).json()["session_id"]
+    for i in range(3):
+        r_ok = client.post("/api/ask", json={"question": f"Ai ký Quyết định 125/QĐ-SGDĐT? ({i + 1})", "session_id": s1})
+        assert r_ok.status_code == 200
+    r_4 = client.post("/api/ask", json={"question": "Câu thứ 4 vượt giới hạn?", "session_id": s1})
+    assert r_4.status_code == 403
+
+    # Tạo thêm 4 phiên (tổng 5 lượt), kể cả xóa bớt 1 phiên thì lượt tạo thứ 6 vẫn bị chặn 403
+    for _ in range(4):
+        assert client.post("/api/sessions", json={}).status_code == 200
+    assert client.delete(f"/api/sessions/{s1}").status_code == 200
+    assert client.post("/api/sessions", json={}).status_code == 403
+    assert client.post("/api/ask", json={"question": "Hỏi tự tạo phiên mới"}).status_code == 403
+
+    # Đã đăng nhập -> không giới hạn cả tạo phiên lẫn số câu hỏi mỗi phiên
+    q_admin = client.get("/api/sessions", headers=admin_headers).json()["quota"]
+    assert q_admin["unlimited"] is True
+    s_admin = client.post("/api/sessions", headers=admin_headers, json={}).json()["session_id"]
+    for i in range(4):
+        r_a = client.post("/api/ask", headers=admin_headers, json={"question": f"Ai ký Quyết định 125/QĐ-SGDĐT? ({i + 1})", "session_id": s_admin})
+        assert r_a.status_code == 200
+        assert r_a.json()["quota"]["unlimited"] is True

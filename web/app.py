@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -30,7 +31,12 @@ from pydantic import BaseModel
 from src import uploads
 from src.archive import ArchiveManager, get_archive_manager
 from src.archive_qa import get_session_manager, handle_archive_query
-from src.chat_store import ChatSessionStore, get_chat_store
+from src.chat_store import (
+    GUEST_MAX_SESSION_CREATES,
+    GUEST_MAX_TURNS_PER_SESSION,
+    ChatSessionStore,
+    get_chat_store,
+)
 from src.cloud_store import get_cloud_store
 from src.config import DATA_DIR, MODELS_DIR, OCR_DIR, RAW_DIR
 from src.ingest import PAGES_PATH, read_jsonl, read_manifest
@@ -466,20 +472,81 @@ class SessionUpdateRequest(BaseModel):
     selected_doc_ids: list[str] | None = None
 
 
+_SAFE_GUEST_COOKIE = re.compile(r"^[A-Za-z0-9_\-]{8,64}$")
+
+
+def _guest_key(request: Request | None, response: Response | None = None, *, issue_cookie: bool = False) -> str:
+    if not isinstance(request, Request):
+        return "ip:local"
+    ck = request.cookies.get("nb_guest_id", "").strip()
+    if ck and _SAFE_GUEST_COOKIE.match(ck):
+        return f"ck:{ck}"
+    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    host = xff or (request.client.host if request.client else "local")
+    ip_key = f"ip:{host}"
+    if issue_cookie and response is not None and _chat_store().get_guest_created_count(ip_key) == 0:
+        gid = secrets.token_hex(12)
+        response.set_cookie("nb_guest_id", gid, httponly=True, samesite="lax", path="/", max_age=30 * 86400)
+        return f"ck:{gid}"
+    return ip_key
+
+
+def _quota_payload(
+    request: Request | None,
+    response: Response | None = None,
+    *,
+    role: str | None = None,
+    issue_cookie: bool = False,
+) -> dict:
+    eff_role = role if role is not None else _resolve_request_role(request, None)
+    if eff_role != "public":
+        return {
+            "authenticated": True,
+            "unlimited": True,
+            "max_turns_per_session": None,
+            "max_session_creates": None,
+            "guest_sessions_created": 0,
+            "remaining_session_creates": None,
+        }
+    gkey = _guest_key(request, response, issue_cookie=issue_cookie)
+    created = _chat_store().get_guest_created_count(gkey)
+    return {
+        "authenticated": False,
+        "unlimited": False,
+        "max_turns_per_session": GUEST_MAX_TURNS_PER_SESSION,
+        "max_session_creates": GUEST_MAX_SESSION_CREATES,
+        "guest_sessions_created": created,
+        "remaining_session_creates": max(0, GUEST_MAX_SESSION_CREATES - created),
+    }
+
+
 @app.get("/api/sessions")
-def list_chat_sessions_api():
-    return {"sessions": _chat_store().list_sessions()}
+def list_chat_sessions_api(request: Request, response: Response):
+    return {
+        "sessions": _chat_store().list_sessions(),
+        "quota": _quota_payload(request, response, issue_cookie=True),
+    }
 
 
 @app.post("/api/sessions")
-def create_chat_session_api(req: SessionCreateRequest | None = None):
+def create_chat_session_api(request: Request, req: SessionCreateRequest | None = None):
     store = _chat_store()
+    role = _resolve_request_role(request, None)
+    gkey = _guest_key(request)
+    if role == "public" and store.get_guest_created_count(gkey) >= GUEST_MAX_SESSION_CREATES:
+        raise HTTPException(
+            403,
+            f"Khách chưa đăng nhập chỉ được tạo tối đa {GUEST_MAX_SESSION_CREATES} phiên mới. "
+            "Vui lòng bấm 'Đăng nhập' để sử dụng không giới hạn.",
+        )
     sess = store.create_session(
         title=req.title if req else None,
         selected_doc_ids=req.selected_doc_ids if req else None,
     )
+    if role == "public":
+        store.increment_guest_created_count(gkey)
     get_cloud_store().sync_chat_sessions(store.path)
-    return sess
+    return sess | {"quota": _quota_payload(request, role=role)}
 
 
 @app.get("/api/sessions/{session_id}")
@@ -564,6 +631,22 @@ def ask_post(req: AskRequest, request: Request = None):
 
     chat_store = _chat_store()
     persisted = chat_store.get_session(req.session_id) if req.session_id else None
+    gkey = _guest_key(request)
+    if effective_role == "public":
+        if persisted is not None:
+            if chat_store.count_user_turns(persisted["session_id"]) >= GUEST_MAX_TURNS_PER_SESSION:
+                raise HTTPException(
+                    403,
+                    f"Khách chưa đăng nhập chỉ được hỏi tối đa {GUEST_MAX_TURNS_PER_SESSION} câu trong mỗi phiên. "
+                    "Vui lòng bấm 'Đăng nhập' để chat không giới hạn.",
+                )
+        elif chat_store.get_guest_created_count(gkey) >= GUEST_MAX_SESSION_CREATES:
+            raise HTTPException(
+                403,
+                f"Khách chưa đăng nhập chỉ được tạo tối đa {GUEST_MAX_SESSION_CREATES} phiên mới. "
+                "Vui lòng bấm 'Đăng nhập' để sử dụng không giới hạn.",
+            )
+
     if persisted is not None:
         session = get_session_manager().hydrate(
             persisted["session_id"],
@@ -597,9 +680,12 @@ def ask_post(req: AskRequest, request: Request = None):
     if "doc_ids" in getattr(req, "model_fields_set", set()):
         append_kwargs["selected_doc_ids"] = req.doc_ids
     sess_summary = chat_store.append_turn(session.session_id, q, out, **append_kwargs)
+    if effective_role == "public" and persisted is None:
+        chat_store.increment_guest_created_count(gkey)
     get_cloud_store().sync_chat_sessions(chat_store.path)
     out["session_id"] = sess_summary["session_id"]
     out["session"] = sess_summary
+    out["quota"] = _quota_payload(request, role=effective_role)
     return out
 
 

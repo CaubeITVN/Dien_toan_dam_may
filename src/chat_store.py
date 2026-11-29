@@ -16,6 +16,8 @@ from src.config import DATA_DIR
 
 CHAT_SESSIONS_FILENAME = "chat_sessions.json"
 DEFAULT_SESSION_TITLE = "Cuộc trò chuyện mới"
+GUEST_MAX_TURNS_PER_SESSION = 3
+GUEST_MAX_SESSION_CREATES = 5
 _SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9_\-]{3,80}$")
 _UNSET = object()
 
@@ -63,11 +65,13 @@ class ChatSessionStore:
         self.max_sessions = max(1, int(max_sessions))
         self.max_messages = max(2, int(max_messages))
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._guest_usage: dict[str, dict[str, Any]] = {}
         self.reload()
 
     def reload(self) -> None:
         with self._lock:
             self._sessions = {}
+            self._guest_usage = {}
             if not self.path.is_file():
                 return
             try:
@@ -88,6 +92,15 @@ class ChatSessionStore:
                 msgs = sess.get("messages")
                 sess["messages"] = list(msgs[-self.max_messages:]) if isinstance(msgs, list) else []
                 self._sessions[sid] = sess
+            raw_guest = raw.get("guest_usage")
+            if isinstance(raw_guest, dict):
+                for gkey, gval in raw_guest.items():
+                    if not isinstance(gkey, str) or not gkey or not isinstance(gval, dict):
+                        continue
+                    self._guest_usage[gkey] = {
+                        "created_sessions": max(0, int(gval.get("created_sessions", 0) or 0)),
+                        "updated_at": str(gval.get("updated_at") or _utc_now_iso()),
+                    }
 
     def _save_unlocked(self) -> None:
         if len(self._sessions) > self.max_sessions:
@@ -98,8 +111,16 @@ class ChatSessionStore:
             )
             self._sessions = {s["session_id"]: s for s in ordered[:self.max_sessions]}
 
+        if len(self._guest_usage) > 500:
+            ordered_g = sorted(
+                self._guest_usage.items(),
+                key=lambda kv: str(kv[1].get("updated_at") or ""),
+                reverse=True,
+            )
+            self._guest_usage = dict(ordered_g[:500])
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"version": 1, "sessions": self._sessions}
+        payload = {"version": 1, "sessions": self._sessions, "guest_usage": self._guest_usage}
         fd, tmp_name = tempfile.mkstemp(prefix=".chat_sessions.", suffix=".tmp", dir=str(self.path.parent))
         tmp_path = Path(tmp_name)
         try:
@@ -265,6 +286,41 @@ class ChatSessionStore:
             sess["updated_at"] = now
             self._save_unlocked()
             return self._summary(sess)
+
+    def session_exists(self, session_id: str | None) -> bool:
+        sid = (session_id or "").strip()
+        if not _SAFE_SESSION_ID.match(sid):
+            return False
+        with self._lock:
+            return sid in self._sessions
+
+    def count_user_turns(self, session_id: str | None) -> int:
+        sid = (session_id or "").strip()
+        if not _SAFE_SESSION_ID.match(sid):
+            return 0
+        with self._lock:
+            sess = self._sessions.get(sid)
+            if sess is None:
+                return 0
+            return sum(1 for m in (sess.get("messages") or []) if isinstance(m, dict) and m.get("role") == "user")
+
+    def get_guest_created_count(self, guest_key: str) -> int:
+        if not guest_key:
+            return 0
+        with self._lock:
+            rec = self._guest_usage.get(guest_key)
+            return max(0, int(rec.get("created_sessions", 0) or 0)) if isinstance(rec, dict) else 0
+
+    def increment_guest_created_count(self, guest_key: str) -> int:
+        if not guest_key:
+            return 0
+        with self._lock:
+            rec = self._guest_usage.get(guest_key)
+            cur = max(0, int(rec.get("created_sessions", 0) or 0)) if isinstance(rec, dict) else 0
+            nxt = cur + 1
+            self._guest_usage[guest_key] = {"created_sessions": nxt, "updated_at": _utc_now_iso()}
+            self._save_unlocked()
+            return nxt
 
     def delete_session(self, session_id: str) -> bool:
         sid = (session_id or "").strip()

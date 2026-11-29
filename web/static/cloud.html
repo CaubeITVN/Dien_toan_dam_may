@@ -200,7 +200,7 @@
   </div>
   <div class="nav-actions">
     <a class="btn" id="navNotebookBtn" href="/">💬 Giao diện Chat NotebookLM</a>
-    <button class="btn" id="cloudAuthBtn" type="button" onclick="handleCloudAuth()">🔐 Đăng nhập Admin</button>
+    <button class="btn" id="cloudAuthBtn" type="button" onclick="handleCloudAuth()">Đăng nhập Admin</button>
     <button class="btn" onclick="loadCloudStatus()">🔄 Làm mới ngay</button>
   </div>
 </header>
@@ -411,10 +411,10 @@ function updateCloudAuthBtn() {
   const btn = document.getElementById("cloudAuthBtn");
   if (!btn) return;
   if (_cloudUser) {
-    btn.textContent = `👤 ${_cloudUser.username || "admin"} · Thoát`;
+    btn.textContent = `${_cloudUser.username || "admin"} · Thoát`;
     btn.title = "Bấm để đăng xuất";
   } else {
-    btn.textContent = "🔐 Đăng nhập Admin";
+    btn.textContent = "Đăng nhập Admin";
     btn.title = "Đăng nhập Quản trị viên để đồng bộ thủ công";
   }
 }

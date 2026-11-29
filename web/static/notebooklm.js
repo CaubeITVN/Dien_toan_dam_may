@@ -26,6 +26,7 @@ const S = {
   busy: false,
   llm: null,
   user: null,
+  quota: null,
 };
 
 function authHeaders(extra = {}) {
@@ -415,7 +416,7 @@ async function uploadPdfFile(file) {
     openSource(d.doc_id);
   } catch (err) {
     msg.textContent = err.status === 401
-      ? "Lỗi: Cần bấm '🔐 Đăng nhập' ở thanh trên cùng trước khi tải PDF lên."
+      ? "Lỗi: Cần bấm 'Đăng nhập' ở thanh trên cùng trước khi tải PDF lên."
       : "Lỗi: " + err.message;
   }
 }
@@ -873,15 +874,39 @@ function renderSessions() {
   }
 }
 
+function updateQuotaUI() {
+  const qEl = $("quotaInfo");
+  if (!qEl) return;
+  if (S.user || S.quota?.unlimited) {
+    qEl.classList.add("hidden");
+    qEl.classList.remove("limit");
+    return;
+  }
+  if (!S.quota) {
+    qEl.classList.add("hidden");
+    return;
+  }
+  const usedTurns = S.messages.filter(m => m.role === "user").length;
+  const maxTurns = S.quota.max_turns_per_session ?? 3;
+  const rem = S.quota.remaining_session_creates ?? 5;
+  const maxSess = S.quota.max_session_creates ?? 5;
+  qEl.textContent = `Khách: ${usedTurns}/${maxTurns} câu · còn ${rem}/${maxSess} lượt tạo phiên`;
+  qEl.classList.toggle("limit", usedTurns >= maxTurns || rem <= 0);
+  qEl.classList.remove("hidden");
+  qEl.onclick = () => { if (!S.user) handleQuickAuth(); };
+}
+
 async function loadSessions() {
   try {
     const res = await api("/api/sessions");
     S.sessions = Array.isArray(res.sessions) ? res.sessions : [];
+    if (res.quota) S.quota = res.quota;
     store.set("sessionsCache", S.sessions);
   } catch {
     S.sessions = store.get("sessionsCache", []) || [];
   }
   renderSessions();
+  updateQuotaUI();
 }
 
 function applySessionSelectedDocs(selIds) {
@@ -911,6 +936,7 @@ async function openSession(sessionId) {
     updateSessionHeader("☁️ Đã lưu");
     renderSessions();
     renderChat();
+    updateQuotaUI();
     if (innerWidth <= 760) setMobile("chat");
   } catch (e) {
     if (e.status === 404) {
@@ -933,15 +959,18 @@ async function createNewSession(switchToChat = true) {
     S.sessionTitle = sess.title || "Cuộc trò chuyện mới";
     S.sessionPersisted = true;
     S.messages = [];
+    if (sess.quota) S.quota = sess.quota;
     store.set("activeSessionId", S.sessionId);
     updateSessionHeader("☁️ Đã lưu");
     await loadSessions();
     renderChat();
+    updateQuotaUI();
     if (switchToChat && innerWidth <= 760) setMobile("chat");
     $("q")?.focus();
   } catch (e) {
     updateSessionHeader("☁️ Sẵn sàng");
-    alert("Không tạo được phiên mới: " + e.message);
+    alert(e.message || "Không tạo được phiên mới.");
+    updateQuotaUI();
   }
 }
 
@@ -1014,7 +1043,6 @@ function scheduleSyncSessionSources() {
 
 if ($("chatFilter")) $("chatFilter").oninput = renderSessions;
 if ($("newChatBtn")) $("newChatBtn").onclick = () => createNewSession(true);
-if ($("newChatHeaderBtn")) $("newChatHeaderBtn").onclick = () => createNewSession(true);
 if ($("renameSessionBtn")) $("renameSessionBtn").onclick = () => renameSession(S.sessionId, S.sessionTitle);
 
 async function send(text) {
@@ -1031,12 +1059,13 @@ async function send(text) {
   updateSessionHeader("Đang lưu…");
   const userMsg = {role: "user", text: q};
   const pending = {role: "bot", pending: true, useLlm};
-  S.messages.push(userMsg, pending); renderChat();
+  S.messages.push(userMsg, pending); renderChat(); updateQuotaUI();
   if (innerWidth <= 760) setMobile("chat");
   try {
     const all = S.selected.size === S.docs.length;
     pending.answer = await api("/api/ask", {method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({question: q, doc_ids: all ? null : [...S.selected], use_llm: useLlm, session_id: S.sessionId})});
+    if (pending.answer?.quota) S.quota = pending.answer.quota;
     if (pending.answer?.session) {
       S.sessionId = pending.answer.session.session_id;
       S.sessionTitle = pending.answer.session.title || S.sessionTitle;
@@ -1053,6 +1082,7 @@ async function send(text) {
     }
   } catch (e) {
     pending.error = e.message;
+    if (e.status === 403) S.messages = S.messages.filter(m => m !== userMsg);
     updateSessionHeader(S.sessionPersisted ? "☁️ Đã lưu" : "☁️ Sẵn sàng");
     if (/OPENROUTER_API_KEY/i.test(e.message)) {
       pendingQuestionAfterConfig = q;
@@ -1060,7 +1090,7 @@ async function send(text) {
       openLlmModal(e.message);
     }
   }
-  pending.pending = false; S.busy = false; updateSend(); renderChat(); refreshLlm();
+  pending.pending = false; S.busy = false; updateSend(); renderChat(); updateQuotaUI(); refreshLlm();
 }
 function updateSend() { $("sendBtn").disabled = S.busy || !$("q").value.trim(); }
 function autoGrow() {
@@ -1105,13 +1135,14 @@ function syncLlmAuthUI() {
   const qBtn = $("btnQuickAuth");
   if (qBtn) {
     if (S.user) {
-      qBtn.textContent = `👤 ${S.user.username || "admin"} · Thoát`;
+      qBtn.textContent = `${S.user.username || "admin"} · Thoát`;
       qBtn.title = "Bấm để đăng xuất";
     } else {
-      qBtn.textContent = "🔐 Đăng nhập";
-      qBtn.title = "Đăng nhập Quản trị viên để tải PDF lên hoặc truy cập hồ sơ nội bộ";
+      qBtn.textContent = "Đăng nhập";
+      qBtn.title = "Đăng nhập Quản trị viên để chat không giới hạn, tải PDF lên hoặc truy cập hồ sơ nội bộ";
     }
   }
+  updateQuotaUI();
 }
 async function handleQuickAuth() {
   if (S.user) {
@@ -1120,7 +1151,7 @@ async function handleQuickAuth() {
     S.user = null;
     docCache.clear();
     syncLlmAuthUI();
-    Promise.all([loadDocs(), loadStatus()]).catch(() => {});
+    Promise.all([loadDocs(), loadStatus(), loadSessions()]).catch(() => {});
     return;
   }
   const pw = window.prompt("Nhập mật khẩu Quản trị viên (tài khoản admin):");
@@ -1136,7 +1167,7 @@ async function handleQuickAuth() {
       S.user = res.user || {username: "admin", role: "admin"};
       docCache.clear();
       syncLlmAuthUI();
-      Promise.all([loadDocs(), loadStatus()]).catch(() => {});
+      Promise.all([loadDocs(), loadStatus(), loadSessions()]).catch(() => {});
     }
   } catch (e) {
     alert(e.message || "Đăng nhập thất bại.");
@@ -1180,7 +1211,7 @@ async function quickAdminLogin() {
       syncLlmAuthUI();
       setLlmModalMsg("Đã đăng nhập Quản trị viên. Bạn có thể lưu cấu hình API.", true);
       docCache.clear();
-      Promise.all([loadDocs(), loadStatus()]).catch(() => {});
+      Promise.all([loadDocs(), loadStatus(), loadSessions()]).catch(() => {});
     }
   } catch (e) {
     setLlmModalMsg(e.message || "Đăng nhập thất bại.");
