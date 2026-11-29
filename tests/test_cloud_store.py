@@ -154,6 +154,7 @@ def test_chat_sessions_persist_across_container_wipe_and_hf_sync(tmp_path):
         {"status": "answered", "kind": "llm", "text": "Ban hành quy chế lưu trữ. [1]", "citations": [{"doc_id": "qd_01", "page_no": 1}]},
         selected_doc_ids=["qd_01"],
         active_doc_id="qd_01",
+        owner="admin",
     )
     assert summary["session_id"] == "chat_demo01"
     assert summary["message_count"] == 2
@@ -174,7 +175,7 @@ def test_chat_sessions_persist_across_container_wipe_and_hf_sync(tmp_path):
     assert boot["restored"]["chat_sessions"] is True
 
     chat_b = ChatSessionStore(data_b / "chat_sessions.json")
-    loaded = chat_b.get_session("chat_demo01")
+    loaded = chat_b.get_session("chat_demo01", owner="admin")
     assert loaded is not None
     assert loaded["active_doc_id"] == "qd_01"
     assert len(loaded["messages"]) == 2
@@ -209,4 +210,4 @@ def test_chat_sessions_persist_across_container_wipe_and_hf_sync(tmp_path):
     models_c.mkdir(parents=True)
     hf_boot = hf_store.bootstrap_on_startup(data_c, models_c)
     assert hf_boot["restored"]["chat_sessions"] is True
-    assert ChatSessionStore(data_c / "chat_sessions.json").get_session("chat_demo01") is not None
+    assert ChatSessionStore(data_c / "chat_sessions.json").get_session("chat_demo01", owner="admin") is not None

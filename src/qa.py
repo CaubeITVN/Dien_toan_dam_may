@@ -625,9 +625,31 @@ class Assistant:
         title = card.value("title") if card else None
         return (title[:70] + ("…" if len(title) > 70 else "")) if title else name
 
+    @staticmethod
+    def _is_llm_refusal(raw_text: str) -> bool:
+        """Nhận diện trường hợp LLM xác định nguồn không đủ hoặc không liên quan."""
+        from src.llm import REFUSAL_MARK
+
+        raw = str(raw_text or "").strip()
+        if not raw:
+            return False
+        upper = raw.upper()
+        ascii_low = _ascii(raw)
+        if REFUSAL_MARK in upper or "khong du can cu" in ascii_low:
+            return True
+        if not re.search(r"\[\d+\]", raw):
+            if re.search(
+                r"(?:^|\b)(?:nguon|cac nguon|tai lieu|van ban)\b.{0,35}\b"
+                r"(?:khong du|khong co thong tin|khong de cap|khong lien quan|khong chua thong tin)\b"
+                r"|^khong (?:du can cu|du thong tin|tim thay thong tin|co can cu)\b",
+                ascii_low,
+            ):
+                return True
+        return False
+
     def answer_llm(self, question, hits, retrieved, generator, extractive: Answer) -> Answer:
         """LLM diễn đạt từ ≤ MAX_SOURCES đoạn nguồn; câu không qua bộ kiểm bị cắt; cắt hết → trả `extractive`."""
-        from src.llm import MAX_SOURCES, REFUSAL_MARK, build_messages, verify_answer
+        from src.llm import MAX_SOURCES, build_messages, verify_answer
 
         sources, chosen = [], []
         for h, r in zip(hits, retrieved):
@@ -637,6 +659,18 @@ class Assistant:
             text = " ".join(s for s in _SENT_SPLIT.split(c.text) if s and not _INJECTION.search(s))
             sources.append({"label": f"{self.doc_label(c.doc_id)}, trang {c.page_no}", "text": text})
             chosen.append(c)
+        if not sources:
+            return Answer(
+                "refused",
+                "Tôi không tìm thấy đủ căn cứ trong kho văn bản để trả lời.",
+                kind="llm",
+                reason="Không có đoạn nguồn nào đạt ngưỡng căn cứ để chuyển cho mô hình ngôn ngữ.",
+                confidence=extractive.confidence,
+                citations=[],
+                warnings=[],
+                retrieved=retrieved,
+                meta={**extractive.meta, "llm_refused": True, "fallback_extractive": False, "n_sources": 0, "n_kept": 0, "n_dropped": 0},
+            )
         try:
             out = generator(build_messages(question, sources))
         except (RuntimeError, ValueError, OSError) as exc:
@@ -657,14 +691,25 @@ class Assistant:
         if out.get("fallback_from") == "openrouter":
             meta["fallback_from"] = "openrouter"
             meta["fallback_reason"] = out.get("fallback_reason", "")
-        if REFUSAL_MARK in out["text"].upper():
+        if self._is_llm_refusal(out["text"]):
             meta["llm_refused"] = True
             meta["n_kept"] = 0
             meta["n_dropped"] = 0
-            meta["fallback_extractive"] = True
-            extractive.meta = {**extractive.meta, **meta}
-            extractive.warnings.append("LLM cho rằng nguồn không đủ; hiển thị câu trích nguyên văn.")
-            return extractive
+            meta["fallback_extractive"] = False
+            warnings = []
+            if out.get("fallback_from") == "openrouter":
+                warnings.append(f"OpenRouter API lỗi; đã tự động chuyển sang LLM cục bộ ({meta['model'].split('/')[-1]}).")
+            return Answer(
+                "refused",
+                "Tôi không tìm thấy đủ căn cứ trong kho tài liệu để trả lời câu hỏi này.",
+                kind="llm",
+                reason="Mô hình ngôn ngữ xác định các đoạn tài liệu truy hồi không đủ hoặc không liên quan đến câu hỏi.",
+                confidence=extractive.confidence,
+                citations=[],
+                warnings=warnings,
+                retrieved=retrieved,
+                meta={**extractive.meta, **meta},
+            )
         checked = verify_answer(out["text"], sources, _STOP[False])
         kept = [s for s in checked if s.kept]
         meta["dropped"] = [{"text": s.text, "reason": s.reason} for s in checked if not s.kept]

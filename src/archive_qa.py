@@ -11,6 +11,7 @@ Hỗ trợ:
 from __future__ import annotations
 
 from collections import OrderedDict
+import copy
 import re
 import threading
 import time
@@ -19,7 +20,21 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from src.archive import ArchiveManager, get_archive_manager, is_access_allowed
-from src.qa import _DOC_REF, _SUMMARY_INTENT, Answer, Assistant, detect_field
+from src.discovery import (
+    DEFAULT_PAGE_SIZE,
+    _doc_citation_with_meta,
+    _doc_year,
+    build_guided_refusal,
+    default_discovery_state,
+    extract_topic_phrase,
+    format_discovery_reply,
+    is_broad_discovery_query,
+    parse_ordinal_reference,
+    parse_refinement_or_correction,
+    sanitize_discovery_state,
+    search_documents,
+)
+from src.qa import _DOC_REF, _INJECTION, _SUMMARY_INTENT, Answer, Assistant, detect_field
 from src.text import normalize_text, remove_diacritics
 
 
@@ -77,6 +92,7 @@ class ChatSession:
     active_doc_id: str | None = None
     active_file_code: str | None = None
     last_role: str | None = None
+    discovery_state: dict[str, Any] = field(default_factory=default_discovery_state)
     last_seen: float = field(default_factory=time.time)
 
     def add_message(self, role: str, content: str, citations: list[dict] | None = None, kind: str = "text") -> None:
@@ -133,6 +149,7 @@ class SessionManager:
         active_doc_id: str | None = None,
         active_file_code: str | None = None,
         messages: list[dict] | None = None,
+        discovery_state: dict[str, Any] | None = None,
     ) -> ChatSession:
         with self._lock:
             sess = self.get_or_create(session_id)
@@ -155,6 +172,10 @@ class SessionManager:
                 sess.active_doc_id = active_doc_id
             if active_file_code and not sess.active_file_code:
                 sess.active_file_code = active_file_code
+            if isinstance(discovery_state, dict) and not (
+                (sess.discovery_state or {}).get("topic_query") or (sess.discovery_state or {}).get("pending_action")
+            ):
+                sess.discovery_state = copy.deepcopy(discovery_state)
             return sess
 
 
@@ -334,17 +355,18 @@ def _extract_doc_headings(assistant: Any, doc_id: str) -> list[tuple[str, str]]:
 
 
 def _heading_to_question(marker: str, title: str, label: str) -> str | None:
-    low = title.lower()
+    short_title = title if len(title) <= 52 else (title[:51].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…")
+    low = short_title.lower()
     if low.startswith((
         "quy định ", "yêu cầu ", "nguyên tắc ", "thẩm quyền ", "trách nhiệm ",
         "đối tượng ", "phạm vi ", "mục tiêu ", "quan điểm ", "giải pháp ",
         "nhiệm vụ ", "chế độ ", "tiêu chuẩn ", "điều kiện ", "sửa đổi", "bổ sung", "thay thế",
     )):
-        q = f"{title} trong {label} được quy định như thế nào?"
+        q = f"{short_title} trong {label}?"
     elif marker.lower().startswith("điều"):
-        q = f"{marker} ({title}) của {label} quy định những gì?"
+        q = f"{marker} ({short_title}) của {label} quy định gì?"
     else:
-        q = f"{title} trong {label} được nêu như thế nào?"
+        q = f"{short_title} trong {label} quy định gì?"
     q_norm = remove_diacritics(q).lower()
     if detect_field(q) is not None or _SUMMARY_INTENT.search(q_norm):
         return None
@@ -481,25 +503,28 @@ def _build_contextual_suggestions(
                 _add(f"{dos_label} gồm những văn bản nào?")
 
     else:
-        near_docs = []
-        for r in retrieved:
-            d_id = r.get("doc_id")
-            if d_id and d_id not in near_docs and float(r.get("coverage", 0.0)) >= 0.2:
-                near_docs.append(d_id)
-        for d_id in near_docs[:2]:
-            d_label = assistant.doc_label(d_id)
-            d_headings = _extract_doc_headings(assistant, d_id)
-            picked_q = None
-            for marker, title in d_headings:
-                if not _topic_already_asked(title):
-                    picked_q = _heading_to_question(marker, title, d_label)
-                    if picked_q:
-                        break
-            _add(picked_q or f"Tóm tắt {d_label}")
+        llm_refused = bool((out.get("meta") or {}).get("llm_refused"))
+        if not llm_refused:
+            near_docs = []
+            for r in retrieved:
+                d_id = r.get("doc_id")
+                if d_id and d_id not in near_docs and float(r.get("coverage", 0.0)) >= 0.2:
+                    near_docs.append(d_id)
+            for d_id in near_docs[:2]:
+                d_label = assistant.doc_label(d_id)
+                d_headings = _extract_doc_headings(assistant, d_id)
+                picked_q = None
+                for marker, title in d_headings:
+                    if not _topic_already_asked(title):
+                        picked_q = _heading_to_question(marker, title, d_label)
+                        if picked_q:
+                            break
+                _add(picked_q or f"Tóm tắt {d_label}")
         _add("Thống kê kho lưu trữ hiện có gì?")
         _add("Có những phông lưu trữ nào?")
+        _add("Phạm vi điều chỉnh của nghị định về kiểm soát thủ tục hành chính?")
 
-    return candidates[:4]
+    return candidates[:3]
 
 
 _ARCHIVE_REG_NORM_RE = re.compile(
@@ -510,6 +535,145 @@ _ARCHIVE_REG_RAW_RE = re.compile(
     r"\b(?:02/2019/TT-BNV|30/2020/N[ĐD]-CP|156/2026/TT-BTC)\b",
     re.IGNORECASE,
 )
+
+
+def _attach_citation_meta(citations: list[dict], assistant: Assistant, archive_mgr: ArchiveManager) -> list[str]:
+    cited_docs: list[str] = []
+    for c in citations:
+        doc_id = c.get("doc_id")
+        if doc_id:
+            c["label"] = assistant.doc_label(doc_id)
+            cited_docs.append(doc_id)
+            arch_info = archive_mgr.get_doc_archive_info(doc_id)
+            c["fond_name"] = arch_info.get("fond_name", "")
+            c["file_code"] = arch_info.get("file_code", "")
+            c["dossier_title"] = arch_info.get("dossier_title", "")
+            c["retention_period"] = arch_info.get("retention_period", "")
+    return list(dict.fromkeys(cited_docs))
+
+
+def _render_discovery_response(
+    raw_question: str,
+    session: ChatSession,
+    assistant: Assistant,
+    archive_mgr: ArchiveManager,
+    allowed_set: set[str],
+    dstate: dict[str, Any],
+    *,
+    header_note: str = "",
+) -> dict[str, Any]:
+    res = search_documents(
+        assistant,
+        archive_mgr,
+        allowed_set,
+        dstate.get("topic_query") or "",
+        sub_queries=dstate.get("sub_queries") or [],
+        clues=dstate.get("clues") or {},
+    )
+    if res["total"] == 0:
+        fc = res.get("failed_clue") or {}
+        ckey = fc.get("type")
+        cval = fc.get("value")
+        if ckey == "year":
+            dstate["pending_action"] = {"type": "relax_clue", "clue_key": "year", "value": cval}
+            msg = f"Chưa tìm thấy văn bản phù hợp khi giới hạn ở năm **{cval}**. Anh/chị có muốn tìm lại ở tất cả các năm không?"
+            sugs = ["Có, tìm tất cả các năm", "Tôi không nhớ"]
+        elif ckey == "doc_type":
+            dstate["pending_action"] = {"type": "relax_clue", "clue_key": "doc_type", "value": cval}
+            msg = f"Chưa tìm thấy **{cval}** nào khớp chủ đề đang xét. Anh/chị có muốn mở rộng ra mọi loại văn bản không?"
+            sugs = ["Có, tìm mọi loại văn bản"]
+        elif ckey == "sub_query":
+            dstate["pending_action"] = {"type": "relax_clue", "clue_key": "sub_query", "value": cval}
+            msg = f"Chưa tìm thấy văn bản nào vừa khớp chủ đề vừa có nội dung “**{cval}**”. Anh/chị có muốn bỏ điều kiện phụ này để xem lại danh sách trước đó không?"
+            sugs = ["Có, bỏ điều kiện vừa thêm", "Đổi chủ đề khác"]
+        else:
+            dstate["pending_action"] = {"type": "ask_clue"}
+            msg = (
+                f"Chưa tìm thấy văn bản nào khớp với “**{dstate.get('topic_query') or raw_question}**” trong kho được phép truy cập.\n\n"
+                "Anh/chị hãy cung cấp một đầu mối dễ nhớ hơn như: **một cụm từ trong tiêu đề**, "
+                "**cơ quan ban hành**, hoặc **một phần số ký hiệu / năm**."
+            )
+            sugs = ["Thống kê kho lưu trữ hiện có gì?", "Có những phông lưu trữ nào?"]
+        dstate["candidate_doc_ids"] = []
+        dstate["displayed_doc_ids"] = []
+        session.discovery_state = dstate
+        reply = _make_reply(
+            session,
+            raw_question,
+            msg,
+            kind="guided_refusal",
+            reason="Không tìm thấy tài liệu sau khi áp dụng điều kiện lọc; đề xuất nới phạm vi.",
+            citations=[],
+            suggestions=sugs,
+            status="refused",
+        )
+        reply["meta"]["guided_refusal"] = True
+        return reply
+
+    dstate["candidate_doc_ids"] = [it["doc_id"] for it in res["items"]]
+    text, cites, disp_ids, sugs, q_dim = format_discovery_reply(res, dstate, header_note=header_note)
+    dstate["displayed_doc_ids"] = disp_ids
+    dstate["last_question_dim"] = q_dim
+    dstate["pending_action"] = {"type": "clarify", "dimension": q_dim} if q_dim else None
+    session.discovery_state = dstate
+    return _make_reply(
+        session,
+        raw_question,
+        text,
+        kind="discovery",
+        reason=f"Tìm thấy {res['total']} văn bản phù hợp trong phạm vi được phép truy cập.",
+        citations=cites,
+        suggestions=sugs,
+        status="answered",
+    )
+
+
+def _finalize_rag_answer(
+    raw_question: str,
+    ans: Answer,
+    session: ChatSession,
+    assistant: Assistant,
+    archive_mgr: ArchiveManager,
+    allowed_set: set[str],
+    *,
+    identified_doc_id: str | None = None,
+) -> dict[str, Any]:
+    out = asdict(ans)
+    unique_cited = _attach_citation_meta(out["citations"], assistant, archive_mgr)
+
+    if out.get("status") == "refused":
+        if "chỉ thị can thiệp" not in (out.get("reason") or "") and "Chưa chọn nguồn nào" not in (out.get("text") or ""):
+            out = build_guided_refusal(
+                raw_question,
+                out,
+                session,
+                assistant,
+                archive_mgr,
+                allowed_set,
+                identified_doc_id=identified_doc_id,
+            )
+    else:
+        st = sanitize_discovery_state(session.discovery_state, allowed_set)
+        st["pending_action"] = None
+        if len(unique_cited) == 1:
+            session.active_doc_id = unique_cited[0]
+            st["selected_doc_id"] = unique_cited[0]
+        elif out.get("kind") == "list" and len(unique_cited) > 1:
+            session.active_doc_id = None
+        session.discovery_state = st
+        out["suggestions"] = _build_contextual_suggestions(
+            raw_question=raw_question,
+            out=out,
+            session=session,
+            assistant=assistant,
+            archive_mgr=archive_mgr,
+            unique_cited=unique_cited,
+        )
+
+    out["session_id"] = session.session_id
+    session.add_message("user", raw_question)
+    session.add_message("assistant", out["text"], citations=out["citations"], kind=out.get("kind", "rag"))
+    return out
 
 
 def handle_archive_query(
@@ -529,9 +693,196 @@ def handle_archive_query(
         session.messages.clear()
         session.active_doc_id = None
         session.active_file_code = None
+        session.discovery_state = default_discovery_state()
     session.last_role = user_role
 
     raw_question = question.strip()
+    if _INJECTION.search(raw_question):
+        session.add_message("user", raw_question)
+        reply_txt = "Yêu cầu không hợp lệ."
+        session.add_message("assistant", reply_txt, kind="refused")
+        return {
+            "status": "refused",
+            "kind": "refused",
+            "text": reply_txt,
+            "reason": "Phát hiện chỉ thị can thiệp hệ thống prompt.",
+            "citations": [],
+            "warnings": [],
+            "retrieved": [],
+            "meta": {},
+            "suggestions": [],
+            "session_id": session.session_id,
+        }
+
+    # Tính phạm vi văn bản được phép truy cập trước để chặn rò rỉ dữ liệu hạn chế ở mọi nhánh
+    scope_base = set(doc_ids) if doc_ids is not None else set(assistant.doc_pages.keys())
+    has_scope_filter = any([doc_ids is not None, file_code, usage_mode, year])
+    if file_code or usage_mode:
+        arch_filtered = archive_mgr.filter_doc_ids(file_code=file_code, usage_mode=usage_mode)
+        if arch_filtered is not None:
+            scope_base &= arch_filtered
+    if year:
+        target_year = year.strip()
+        scope_base = {
+            d_id for d_id in scope_base
+            if extract_year((assistant.cards.get(d_id).value("issue_date") if assistant.cards.get(d_id) else None)) == target_year
+        }
+    allowed_ids = [
+        d_id
+        for d_id in sorted(scope_base)
+        if is_access_allowed(archive_mgr.get_doc_archive_info(d_id).get("usage_mode"), user_role)
+    ]
+    if scope_base and not allowed_ids:
+        blocked_modes = sorted(
+            {archive_mgr.get_doc_archive_info(d_id).get("usage_mode", "Nội bộ") for d_id in scope_base}
+        )
+        return _access_denied_response(raw_question, session, blocked_modes, user_role)
+
+    allowed_set = set(allowed_ids)
+    dstate = sanitize_discovery_state(getattr(session, "discovery_state", None), allowed_set)
+    session.discovery_state = dstate
+
+    # --- A. THAM CHIẾU THEO SỐ THỨ TỰ ("Cái thứ hai ai ký?", "Số 1") ---
+    ord_idx, ord_remainder = parse_ordinal_reference(raw_question, dstate.get("displayed_doc_ids") or [])
+    if ord_idx is not None:
+        target_doc = dstate["displayed_doc_ids"][ord_idx]
+        dstate["selected_doc_id"] = target_doc
+        dstate["pending_action"] = None
+        session.active_doc_id = target_doc
+        session.discovery_state = dstate
+
+        if ord_remainder and len(ord_remainder.split()) >= 1:
+            ans = assistant.ask(ord_remainder, doc_ids=[target_doc], generator=generator)
+            return _finalize_rag_answer(
+                raw_question, ans, session, assistant, archive_mgr, allowed_set, identified_doc_id=target_doc
+            )
+
+        card = assistant.cards.get(target_doc)
+        label = assistant.doc_label(target_doc)
+        yr = _doc_year(card)
+        issuer = (card.value("issuer") if card else None) or "Chưa trích được"
+        signer = (card.value("signer") if card else None) or "Chưa trích được trong thẻ"
+        subj = (card.value("subject") or card.value("title") if card else None) or ""
+        cite = _doc_citation_with_meta(assistant, archive_mgr, target_doc, 1, 0, 120, fallback_text=subj or label)
+        txt = (
+            f"Đã chọn mục số **{ord_idx + 1}**: **{label}**" + (f" ({yr})" if yr else "") + ".\n"
+            f"- **Cơ quan ban hành:** {issuer}\n"
+            f"- **Người ký:** {signer}\n"
+            + (f"- **Trích yếu:** {subj} [1]" if subj else "- Xem trang 1 tài liệu [1]")
+        )
+        return _make_reply(
+            session,
+            raw_question,
+            txt,
+            kind="discovery",
+            reason=f"Chọn văn bản số {ord_idx + 1} trong danh sách vừa hiển thị.",
+            citations=[cite],
+            suggestions=[f"Tóm tắt {label}", "Quay lại danh sách"],
+        )
+
+    # --- B. XÁC NHẬN ĐỀ XUẤT / BỔ SUNG / SỬA MANH MỐI / KHÔNG NHỚ / XEM THÊM ---
+    ref_cmd = parse_refinement_or_correction(raw_question, dstate)
+    if ref_cmd is not None:
+        act = ref_cmd["action"]
+        if act == "confirm_pending" and dstate.get("pending_action"):
+            pa = dstate["pending_action"]
+            if pa.get("type") == "open_pdf" and pa.get("doc_id") in allowed_set:
+                target_doc = pa["doc_id"]
+                page_no = int(pa.get("page_no") or 1)
+                label = assistant.doc_label(target_doc)
+                dstate["pending_action"] = None
+                session.discovery_state = dstate
+                cite = _doc_citation_with_meta(assistant, archive_mgr, target_doc, page_no, 0, 0, fallback_text=label)
+                reply = _make_reply(
+                    session,
+                    raw_question,
+                    f"Đã mở bản PDF gốc của **{label}** (trang {page_no}) để anh/chị kiểm tra trực tiếp [1].",
+                    kind="discovery_action",
+                    reason="Thực hiện mở tài liệu PDF gốc theo xác nhận của người dùng.",
+                    citations=[cite],
+                    suggestions=[f"Tóm tắt {label}", "Tìm tài liệu khác"],
+                )
+                reply["open_viewer"] = {"doc_id": target_doc, "page_no": page_no, "start": 0, "end": 0}
+                return reply
+            if pa.get("type") == "relax_clue":
+                ckey = pa.get("clue_key")
+                if ckey == "sub_query" and dstate["sub_queries"]:
+                    dstate["sub_queries"] = dstate["sub_queries"][:-1]
+                elif ckey in dstate["clues"]:
+                    dstate["clues"].pop(ckey, None)
+                dstate["pending_action"] = None
+                dstate["page_offset"] = 0
+                note = "Đã bỏ điều kiện vừa giới hạn và giữ các manh mối còn lại."
+                return _render_discovery_response(raw_question, session, assistant, archive_mgr, allowed_set, dstate, header_note=note)
+
+        if act == "relax_year":
+            dstate["clues"].pop("year", None)
+            dstate["pending_action"] = None
+            dstate["page_offset"] = 0
+            return _render_discovery_response(
+                raw_question, session, assistant, archive_mgr, allowed_set, dstate,
+                header_note="Đã mở rộng tìm kiếm ra tất cả các năm:"
+            )
+
+        if act == "dont_remember":
+            prev_pa = dstate.get("pending_action")
+            dim = dstate.get("last_question_dim")
+            dstate["pending_action"] = None
+            if prev_pa and prev_pa.get("type") == "relax_clue":
+                ckey = prev_pa.get("clue_key")
+                if ckey == "sub_query" and dstate["sub_queries"]:
+                    dstate["sub_queries"] = dstate["sub_queries"][:-1]
+                elif ckey in dstate["clues"]:
+                    dstate["clues"].pop(ckey, None)
+                if ckey in ("year", "doc_type") and ckey not in dstate["dismissed_clues"]:
+                    dstate["dismissed_clues"].append(ckey)
+                dstate["page_offset"] = 0
+                dstate["origin"] = "discovery"
+                return _render_discovery_response(
+                    raw_question, session, assistant, archive_mgr, allowed_set, dstate,
+                    header_note="Không sao, đã bỏ điều kiện vừa lọc để anh/chị tiếp tục chọn hoặc lọc theo dấu hiệu khác:"
+                )
+            if dim and dim not in dstate["dismissed_clues"]:
+                dstate["dismissed_clues"].append(dim)
+            if dim == "year" and (dstate["clues"].get("year") or {}).get("certainty") == "soft":
+                dstate["clues"].pop("year", None)
+            if dstate.get("topic_query"):
+                return _render_discovery_response(
+                    raw_question, session, assistant, archive_mgr, allowed_set, dstate,
+                    header_note="Không sao, giữ nguyên phạm vi hiện tại để anh/chị chọn hoặc lọc theo dấu hiệu khác:"
+                )
+
+        if act == "show_more":
+            total_cands = len(dstate.get("candidate_doc_ids") or [])
+            psize = dstate.get("page_size", DEFAULT_PAGE_SIZE)
+            if dstate["page_offset"] + psize < total_cands:
+                dstate["page_offset"] += psize
+            else:
+                dstate["page_offset"] = 0
+            dstate["pending_action"] = None
+            return _render_discovery_response(raw_question, session, assistant, archive_mgr, allowed_set, dstate)
+
+        if act == "show_list":
+            dstate["pending_action"] = None
+            return _render_discovery_response(raw_question, session, assistant, archive_mgr, allowed_set, dstate)
+
+        if act == "refine":
+            dstate["pending_action"] = None
+            dstate["page_offset"] = 0
+            if ref_cmd.get("year"):
+                dstate["clues"]["year"] = {
+                    "value": ref_cmd["year"],
+                    "certainty": ref_cmd.get("year_certainty") or "hard",
+                }
+                if "year" in dstate["dismissed_clues"]:
+                    dstate["dismissed_clues"].remove("year")
+            if ref_cmd.get("doc_type"):
+                dstate["clues"]["doc_type"] = {"value": ref_cmd["doc_type"], "certainty": "hard"}
+            sub_q = (ref_cmd.get("sub_query") or "").strip()
+            if sub_q and sub_q not in dstate["sub_queries"]:
+                dstate["sub_queries"].append(sub_q)
+            return _render_discovery_response(raw_question, session, assistant, archive_mgr, allowed_set, dstate)
+
     resolved_q, auto_doc_ids = resolve_anaphora(raw_question, session, assistant)
     effective_doc_ids = doc_ids if doc_ids is not None else auto_doc_ids
 
@@ -803,6 +1154,14 @@ def handle_archive_query(
                 suggestions=dos_suggestions,
             )
 
+    # --- 2b. TÌM TÀI LIỆU TỪ TRUY VẤN MỞ / CHỦ ĐỀ MƠ HỒ (VD: "sở giáo dục", "đổi chủ đề...") ---
+    if allowed_set and not is_specific_doc_q and auto_doc_ids is None and is_broad_discovery_query(raw_question, assistant):
+        fresh = default_discovery_state()
+        fresh["topic_query"] = extract_topic_phrase(raw_question)
+        session.active_doc_id = None
+        session.discovery_state = fresh
+        return _render_discovery_response(raw_question, session, assistant, archive_mgr, allowed_set, fresh)
+
     # --- 3. Ý ĐỊNH RAG NỘI DUNG VĂN BẢN (GỌI CỐT LÕI ASSISTANT CÓ DẪN NGUỒN KÉP) ---
     base_ids = set(effective_doc_ids) if effective_doc_ids is not None else set(assistant.doc_pages.keys())
     has_filter = any([effective_doc_ids is not None, file_code, year, usage_mode])
@@ -823,54 +1182,31 @@ def handle_archive_query(
         base_ids = year_matched
 
     if base_ids:
-        allowed_ids = [
+        rag_allowed_ids = [
             d_id
             for d_id in sorted(base_ids)
             if is_access_allowed(archive_mgr.get_doc_archive_info(d_id).get("usage_mode"), user_role)
         ]
-        if not allowed_ids:
+        if not rag_allowed_ids:
             blocked_modes = sorted(
                 {archive_mgr.get_doc_archive_info(d_id).get("usage_mode", "Nội bộ") for d_id in base_ids}
             )
             return _access_denied_response(raw_question, session, blocked_modes, user_role)
-        qa_doc_ids = allowed_ids if (has_filter or len(allowed_ids) < len(assistant.doc_pages)) else None
+        qa_doc_ids = rag_allowed_ids if (has_filter or len(rag_allowed_ids) < len(assistant.doc_pages)) else None
     else:
         qa_doc_ids = [] if has_filter else None
 
+    explicit_doc_id = assistant.find_doc(resolved_q, allowed=allowed_set)
+    if explicit_doc_id is None and isinstance(qa_doc_ids, list) and len(qa_doc_ids) == 1:
+        explicit_doc_id = qa_doc_ids[0]
+
     ans: Answer = assistant.ask(resolved_q, doc_ids=qa_doc_ids, generator=generator)
-    out = asdict(ans)
-
-    # Đính kèm thông tin Phông và Hồ sơ vào từng trích dẫn citations
-    cited_docs: list[str] = []
-    for c in out["citations"]:
-        doc_id = c.get("doc_id")
-        c["label"] = assistant.doc_label(doc_id)
-        if doc_id:
-            cited_docs.append(doc_id)
-            arch_info = archive_mgr.get_doc_archive_info(doc_id)
-            c["fond_name"] = arch_info.get("fond_name", "")
-            c["file_code"] = arch_info.get("file_code", "")
-            c["dossier_title"] = arch_info.get("dossier_title", "")
-            c["retention_period"] = arch_info.get("retention_period", "")
-    unique_cited = list(dict.fromkeys(cited_docs))
-    if len(unique_cited) == 1:
-        session.active_doc_id = unique_cited[0]
-    elif out.get("kind") == "list" and len(unique_cited) > 1:
-        session.active_doc_id = None
-
-    out["suggestions"] = _build_contextual_suggestions(
-        raw_question=raw_question,
-        out=out,
-        session=session,
-        assistant=assistant,
-        archive_mgr=archive_mgr,
-        unique_cited=unique_cited,
+    return _finalize_rag_answer(
+        raw_question,
+        ans,
+        session,
+        assistant,
+        archive_mgr,
+        allowed_set,
+        identified_doc_id=explicit_doc_id,
     )
-
-    out["session_id"] = session.session_id
-
-    # Lưu lại lịch sử hội thoại
-    session.add_message("user", raw_question)
-    session.add_message("assistant", out["text"], citations=out["citations"], kind=out.get("kind", "rag"))
-
-    return out

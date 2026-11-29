@@ -256,7 +256,7 @@ def readyz():
 @app.get("/api/cloud/status")
 def cloud_status():
     """Tổng hợp trạng thái vận hành đám mây, tài nguyên Container, lưu trữ bền vững và LLM."""
-    n_sessions = len(_chat_store().list_sessions())
+    n_sessions = _chat_store().count_persisted_sessions()
     corpus = {"n_docs": 0, "n_pages": 0, "n_chunks": 0, "n_fonds": 0, "n_dossiers": 0, "n_sessions": n_sessions}
     if "assistant" in state:
         a = _assistant()
@@ -332,23 +332,33 @@ def _extract_token(request: Request) -> str:
     return ""
 
 
-def _resolve_request_role(request: Request | None, claimed_role: str | None) -> str:
-    """Ưu tiên vai trò từ token đã xác thực ở Backend; HTTP chưa đăng nhập luôn ép về 'public'."""
+def _resolve_request_identity(request: Request | None, claimed_role: str | None = None) -> tuple[str, str | None]:
+    """Xác định (role, username) từ token đã xác thực ở Backend; HTTP chưa đăng nhập luôn ép về ('public', None)."""
     if not isinstance(request, Request):
-        return (claimed_role or "public").strip().lower()
+        role = (claimed_role or "public").strip().lower()
+        return role, (None if role == "public" else role)
     hdr_token = _extract_header_token(request)
     if hdr_token:
         user = get_auth_manager().verify_token(hdr_token)
         if not user:
             raise HTTPException(401, "Phiên đăng nhập không hợp lệ hoặc đã hết hạn")
-        return str(user.get("role") or "public")
+        role = str(user.get("role") or "public")
+        uname = str(user.get("username") or "").strip() or None
+        return role, (uname if role != "public" else None)
     if request.method in ("GET", "HEAD"):
         cookie_token = request.cookies.get("archive_token", "").strip()
         if cookie_token:
             user = get_auth_manager().verify_token(cookie_token)
             if user:
-                return str(user.get("role") or "public")
-    return "public"
+                role = str(user.get("role") or "public")
+                uname = str(user.get("username") or "").strip() or None
+                return role, (uname if role != "public" else None)
+    return "public", None
+
+
+def _resolve_request_role(request: Request | None, claimed_role: str | None) -> str:
+    """Ưu tiên vai trò từ token đã xác thực ở Backend; HTTP chưa đăng nhập luôn ép về 'public'."""
+    return _resolve_request_identity(request, claimed_role)[0]
 
 
 def _require_auth(request: Request, allowed_roles: tuple[str, ...] = ("admin", "internal")) -> dict:
@@ -481,8 +491,9 @@ def _guest_key(request: Request | None, response: Response | None = None, *, iss
     ck = request.cookies.get("nb_guest_id", "").strip()
     if ck and _SAFE_GUEST_COOKIE.match(ck):
         return f"ck:{ck}"
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
     xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    host = xff or (request.client.host if request.client else "local")
+    host = cf_ip or xff or (request.client.host if request.client else "local")
     ip_key = f"ip:{host}"
     if issue_cookie and response is not None and _chat_store().get_guest_created_count(ip_key) == 0:
         gid = secrets.token_hex(12)
@@ -497,6 +508,8 @@ def _quota_payload(
     *,
     role: str | None = None,
     issue_cookie: bool = False,
+    session_id: str | None = None,
+    guest_key: str | None = None,
 ) -> dict:
     eff_role = role if role is not None else _resolve_request_role(request, None)
     if eff_role != "public":
@@ -507,9 +520,14 @@ def _quota_payload(
             "max_session_creates": None,
             "guest_sessions_created": 0,
             "remaining_session_creates": None,
+            "session_id": session_id,
+            "session_turns_used": None,
+            "remaining_turns_in_session": None,
         }
-    gkey = _guest_key(request, response, issue_cookie=issue_cookie)
-    created = _chat_store().get_guest_created_count(gkey)
+    gkey = guest_key or _guest_key(request, response, issue_cookie=issue_cookie)
+    store = _chat_store()
+    created = store.get_guest_created_count(gkey)
+    turns_used = store.count_user_turns(session_id) if session_id else 0
     return {
         "authenticated": False,
         "unlimited": False,
@@ -517,49 +535,70 @@ def _quota_payload(
         "max_session_creates": GUEST_MAX_SESSION_CREATES,
         "guest_sessions_created": created,
         "remaining_session_creates": max(0, GUEST_MAX_SESSION_CREATES - created),
+        "session_id": session_id,
+        "session_turns_used": turns_used,
+        "remaining_turns_in_session": max(0, GUEST_MAX_TURNS_PER_SESSION - turns_used),
     }
 
 
 @app.get("/api/sessions")
 def list_chat_sessions_api(request: Request, response: Response):
+    role, owner = _resolve_request_identity(request, None)
+    gkey = _guest_key(request, response, issue_cookie=True) if role == "public" else None
     return {
-        "sessions": _chat_store().list_sessions(),
-        "quota": _quota_payload(request, response, issue_cookie=True),
+        "sessions": _chat_store().list_sessions(owner=owner),
+        "quota": _quota_payload(request, role=role, guest_key=gkey),
     }
 
 
 @app.post("/api/sessions")
-def create_chat_session_api(request: Request, req: SessionCreateRequest | None = None):
+def create_chat_session_api(request: Request, response: Response, req: SessionCreateRequest | None = None):
     store = _chat_store()
-    role = _resolve_request_role(request, None)
-    gkey = _guest_key(request)
-    if role == "public" and store.get_guest_created_count(gkey) >= GUEST_MAX_SESSION_CREATES:
-        raise HTTPException(
-            403,
-            f"Khách chưa đăng nhập chỉ được tạo tối đa {GUEST_MAX_SESSION_CREATES} phiên mới. "
-            "Vui lòng bấm 'Đăng nhập' để sử dụng không giới hạn.",
-        )
-    sess = store.create_session(
-        title=req.title if req else None,
-        selected_doc_ids=req.selected_doc_ids if req else None,
-    )
+    role, owner = _resolve_request_identity(request, None)
+    gkey = _guest_key(request, response, issue_cookie=True) if role == "public" else ""
+    reserved_create = False
     if role == "public":
-        store.increment_guest_created_count(gkey)
-    get_cloud_store().sync_chat_sessions(store.path)
-    return sess | {"quota": _quota_payload(request, role=role)}
+        if not store.reserve_guest_session_create(gkey, GUEST_MAX_SESSION_CREATES):
+            raise HTTPException(
+                403,
+                f"Khách chưa đăng nhập chỉ được tạo tối đa {GUEST_MAX_SESSION_CREATES} phiên mới. "
+                "Vui lòng bấm 'Đăng nhập' để sử dụng không giới hạn.",
+            )
+        reserved_create = True
+    try:
+        sess = store.create_session(
+            title=req.title if req else None,
+            selected_doc_ids=req.selected_doc_ids if req else None,
+            owner=owner,
+            guest_key=(gkey if owner is None else None),
+        )
+        if reserved_create:
+            store.commit_guest_session_create(gkey)
+            reserved_create = False
+    except BaseException:
+        if reserved_create:
+            store.release_guest_session_create(gkey)
+        raise
+    if owner:
+        get_cloud_store().sync_chat_sessions(store.path)
+    return sess | {"quota": _quota_payload(request, role=role, session_id=sess["session_id"], guest_key=(gkey or None))}
 
 
 @app.get("/api/sessions/{session_id}")
-def get_chat_session_api(session_id: str):
-    sess = _chat_store().get_session(session_id)
+def get_chat_session_api(session_id: str, request: Request, response: Response):
+    role, owner = _resolve_request_identity(request, None)
+    gkey = _guest_key(request, response, issue_cookie=True) if role == "public" else None
+    sess = _chat_store().get_session(session_id, owner=owner, guest_key=gkey)
     if sess is None:
         raise HTTPException(404, "Không tìm thấy phiên trò chuyện")
-    return sess
+    return sess | {"quota": _quota_payload(request, role=role, session_id=session_id, guest_key=gkey)}
 
 
 @app.patch("/api/sessions/{session_id}")
-def update_chat_session_api(session_id: str, req: SessionUpdateRequest):
+def update_chat_session_api(session_id: str, req: SessionUpdateRequest, request: Request):
     store = _chat_store()
+    role, owner = _resolve_request_identity(request, None)
+    gkey = _guest_key(request, None, issue_cookie=False) if role == "public" else None
     fields = getattr(req, "model_fields_set", set())
     kwargs: dict = {}
     if "title" in fields:
@@ -567,20 +606,24 @@ def update_chat_session_api(session_id: str, req: SessionUpdateRequest):
     if "selected_doc_ids" in fields:
         kwargs["selected_doc_ids"] = req.selected_doc_ids
     try:
-        sess = store.update_session(session_id, **kwargs)
+        sess = store.update_session(session_id, owner=owner, guest_key=gkey, **kwargs)
     except KeyError as exc:
         raise HTTPException(404, "Không tìm thấy phiên trò chuyện") from exc
-    get_cloud_store().sync_chat_sessions(store.path)
+    if owner:
+        get_cloud_store().sync_chat_sessions(store.path)
     return sess
 
 
 @app.delete("/api/sessions/{session_id}")
-def delete_chat_session_api(session_id: str):
+def delete_chat_session_api(session_id: str, request: Request):
     store = _chat_store()
-    if not store.delete_session(session_id):
+    role, owner = _resolve_request_identity(request, None)
+    gkey = _guest_key(request, None, issue_cookie=False) if role == "public" else None
+    if not store.delete_session(session_id, owner=owner, guest_key=gkey):
         raise HTTPException(404, "Không tìm thấy phiên trò chuyện")
     get_session_manager().remove(session_id)
-    get_cloud_store().sync_chat_sessions(store.path)
+    if owner:
+        get_cloud_store().sync_chat_sessions(store.path)
     return {"deleted": session_id}
 
 
@@ -613,12 +656,12 @@ def ask(q: str, request: Request = None):
 
 
 @app.post("/api/ask")
-def ask_post(req: AskRequest, request: Request = None):
+def ask_post(req: AskRequest, request: Request = None, response: Response = None):
     """Hỏi đáp đa vòng có nhớ ngữ cảnh phiên và lưu lịch sử phiên chat bền vững."""
     q = req.question.strip()[:500]
     if not q:
         raise HTTPException(400, "Câu hỏi rỗng")
-    effective_role = _resolve_request_role(request, req.user_role)
+    effective_role, owner = _resolve_request_identity(request, req.user_role)
     generator = None
     if req.use_llm:
         llm = _llm()
@@ -630,62 +673,92 @@ def ask_post(req: AskRequest, request: Request = None):
         generator = llm
 
     chat_store = _chat_store()
-    persisted = chat_store.get_session(req.session_id) if req.session_id else None
-    gkey = _guest_key(request)
+    gkey = _guest_key(request, response, issue_cookie=True) if effective_role == "public" else ""
+    persisted = (
+        chat_store.get_session(req.session_id, owner=owner, guest_key=(gkey if owner is None else None))
+        if req.session_id
+        else None
+    )
+    reserved_turn_sid: str | None = None
+    reserved_create_key: str | None = None
     if effective_role == "public":
         if persisted is not None:
-            if chat_store.count_user_turns(persisted["session_id"]) >= GUEST_MAX_TURNS_PER_SESSION:
+            if not chat_store.reserve_guest_turn(persisted["session_id"], GUEST_MAX_TURNS_PER_SESSION):
                 raise HTTPException(
                     403,
                     f"Khách chưa đăng nhập chỉ được hỏi tối đa {GUEST_MAX_TURNS_PER_SESSION} câu trong mỗi phiên. "
                     "Vui lòng bấm 'Đăng nhập' để chat không giới hạn.",
                 )
-        elif chat_store.get_guest_created_count(gkey) >= GUEST_MAX_SESSION_CREATES:
-            raise HTTPException(
-                403,
-                f"Khách chưa đăng nhập chỉ được tạo tối đa {GUEST_MAX_SESSION_CREATES} phiên mới. "
-                "Vui lòng bấm 'Đăng nhập' để sử dụng không giới hạn.",
+            reserved_turn_sid = persisted["session_id"]
+        else:
+            if not chat_store.reserve_guest_session_create(gkey, GUEST_MAX_SESSION_CREATES):
+                raise HTTPException(
+                    403,
+                    f"Khách chưa đăng nhập chỉ được tạo tối đa {GUEST_MAX_SESSION_CREATES} phiên mới. "
+                    "Vui lòng bấm 'Đăng nhập' để sử dụng không giới hạn.",
+                )
+            reserved_create_key = gkey
+
+    try:
+        if persisted is not None:
+            session = get_session_manager().hydrate(
+                persisted["session_id"],
+                active_doc_id=persisted.get("active_doc_id"),
+                active_file_code=persisted.get("active_file_code"),
+                messages=persisted.get("messages"),
+                discovery_state=persisted.get("discovery_state"),
             )
+        else:
+            # Không tái sử dụng session_id cũ hoặc của tài khoản khác; cấp mã phiên cô lập mới
+            session = get_session_manager().get_or_create(None)
 
-    if persisted is not None:
-        session = get_session_manager().hydrate(
-            persisted["session_id"],
-            active_doc_id=persisted.get("active_doc_id"),
-            active_file_code=persisted.get("active_file_code"),
-            messages=persisted.get("messages"),
+        out = handle_archive_query(
+            q,
+            session=session,
+            assistant=_assistant(),
+            archive_mgr=_archive_mgr(),
+            generator=generator,
+            doc_ids=req.doc_ids,
+            user_role=effective_role,
+            file_code=req.file_code,
+            year=req.year,
+            usage_mode=req.usage_mode,
         )
-    else:
-        session = get_session_manager().get_or_create(req.session_id)
+        for c in out.get("citations", []):
+            if not c.get("label"):
+                c["label"] = _assistant().doc_label(c.get("doc_id", ""))
 
-    out = handle_archive_query(
-        q,
-        session=session,
-        assistant=_assistant(),
-        archive_mgr=_archive_mgr(),
-        generator=generator,
-        doc_ids=req.doc_ids,
-        user_role=effective_role,
-        file_code=req.file_code,
-        year=req.year,
-        usage_mode=req.usage_mode,
-    )
-    for c in out.get("citations", []):
-        if not c.get("label"):
-            c["label"] = _assistant().doc_label(c.get("doc_id", ""))
+        append_kwargs: dict = {
+            "active_doc_id": session.active_doc_id,
+            "active_file_code": session.active_file_code,
+            "discovery_state": getattr(session, "discovery_state", None),
+            "release_guest_turn_sid": reserved_turn_sid,
+            "commit_guest_create_key": reserved_create_key,
+            "owner": owner,
+            "guest_key": (gkey if owner is None else None),
+        }
+        if "doc_ids" in getattr(req, "model_fields_set", set()):
+            append_kwargs["selected_doc_ids"] = req.doc_ids
+        sess_summary = chat_store.append_turn(session.session_id, q, out, **append_kwargs)
+        reserved_turn_sid = None
+        reserved_create_key = None
+    except BaseException:
+        if reserved_turn_sid:
+            chat_store.release_guest_turn(reserved_turn_sid)
+        if reserved_create_key:
+            chat_store.release_guest_session_create(reserved_create_key)
+        raise
 
-    append_kwargs: dict = {
-        "active_doc_id": session.active_doc_id,
-        "active_file_code": session.active_file_code,
-    }
-    if "doc_ids" in getattr(req, "model_fields_set", set()):
-        append_kwargs["selected_doc_ids"] = req.doc_ids
-    sess_summary = chat_store.append_turn(session.session_id, q, out, **append_kwargs)
-    if effective_role == "public" and persisted is None:
-        chat_store.increment_guest_created_count(gkey)
-    get_cloud_store().sync_chat_sessions(chat_store.path)
+    if owner:
+        get_cloud_store().sync_chat_sessions(chat_store.path)
     out["session_id"] = sess_summary["session_id"]
     out["session"] = sess_summary
-    out["quota"] = _quota_payload(request, role=effective_role)
+    out["quota"] = _quota_payload(
+        request,
+        role=effective_role,
+        session_id=sess_summary["session_id"],
+        guest_key=(gkey or None),
+    )
     return out
 
 

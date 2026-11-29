@@ -181,24 +181,25 @@ def test_conversational_chatbot_endpoints(client):
     assert "Phông" in d_stats["text"]
 
 
-def test_chat_sessions_crud_persistence_and_archive_routes_removed(client):
+def test_chat_sessions_crud_persistence_and_archive_routes_removed(client, admin_headers):
     # Cổng lưu trữ cũ đã bị xóa
     assert client.get("/api/archive/tree").status_code == 404
     assert client.get("/api/archive/dossiers").status_code == 404
     assert client.post("/api/archive/search", json={"query": "chuyển đổi số"}).status_code == 404
     assert client.post("/api/llm/config", json={"provider": "openrouter"}).status_code == 401
 
-    # Tạo phiên chat mới
-    r_new = client.post("/api/sessions", json={"selected_doc_ids": ["qd_125"]})
+    # Tạo phiên chat mới (tính theo tài khoản đã đăng nhập mới lưu bền vững)
+    r_new = client.post("/api/sessions", headers=admin_headers, json={"selected_doc_ids": ["qd_125"]})
     assert r_new.status_code == 200
     sess = r_new.json()
     sid = sess["session_id"]
     assert sess["selected_doc_ids"] == ["qd_125"]
-    assert any(s["session_id"] == sid for s in client.get("/api/sessions").json()["sessions"])
+    assert sess["ephemeral"] is False
+    assert any(s["session_id"] == sid for s in client.get("/api/sessions", headers=admin_headers).json()["sessions"])
 
     # Hỏi đáp trong phiên -> tự động đặt tiêu đề & lưu 2 tin nhắn (user + bot)
     q1 = "Quyết định 125/QĐ-SGDĐT quy định nội dung gì?"
-    r_ask1 = client.post("/api/ask", json={"question": q1, "session_id": sid, "doc_ids": ["qd_125"]})
+    r_ask1 = client.post("/api/ask", headers=admin_headers, json={"question": q1, "session_id": sid, "doc_ids": ["qd_125"]})
     assert r_ask1.status_code == 200
     ans1 = r_ask1.json()
     assert ans1["status"] == "answered"
@@ -206,20 +207,24 @@ def test_chat_sessions_crud_persistence_and_archive_routes_removed(client):
     assert ans1["session"]["message_count"] == 2
     assert "Quyết định 125" in ans1["session"]["title"]
 
-    detail = client.get(f"/api/sessions/{sid}").json()
+    detail = client.get(f"/api/sessions/{sid}", headers=admin_headers).json()
     assert len(detail["messages"]) == 2
     assert detail["messages"][0]["role"] == "user"
     assert detail["messages"][1]["role"] == "bot"
     assert detail["messages"][1]["answer"]["citations"]
 
     # Đổi tên phiên chat
-    r_upd = client.patch(f"/api/sessions/{sid}", json={"title": "Tra cứu Quyết định 125", "selected_doc_ids": ["qd_125"]})
+    r_upd = client.patch(
+        f"/api/sessions/{sid}",
+        headers=admin_headers,
+        json={"title": "Tra cứu Quyết định 125", "selected_doc_ids": ["qd_125"]},
+    )
     assert r_upd.status_code == 200
     assert r_upd.json()["title"] == "Tra cứu Quyết định 125"
 
     # Mô phỏng container mất bộ nhớ RAM của SessionManager -> hydrate từ chat_store khi hỏi nối tiếp
     get_session_manager().sessions.clear()
-    r_ask2 = client.post("/api/ask", json={"question": "Ai ký?", "session_id": sid})
+    r_ask2 = client.post("/api/ask", headers=admin_headers, json={"question": "Ai ký?", "session_id": sid})
     assert r_ask2.status_code == 200
     ans2 = r_ask2.json()
     assert ans2["status"] == "answered"
@@ -228,10 +233,10 @@ def test_chat_sessions_crud_persistence_and_archive_routes_removed(client):
     assert ans2["session"]["title"] == "Tra cứu Quyết định 125"
 
     # Xóa phiên chat
-    r_del = client.delete(f"/api/sessions/{sid}")
+    r_del = client.delete(f"/api/sessions/{sid}", headers=admin_headers)
     assert r_del.status_code == 200
     assert r_del.json()["deleted"] == sid
-    assert client.get(f"/api/sessions/{sid}").status_code == 404
+    assert client.get(f"/api/sessions/{sid}", headers=admin_headers).status_code == 404
 
 
 def test_guest_chat_and_session_limits_vs_authenticated_unlimited(client, admin_headers):
@@ -265,3 +270,103 @@ def test_guest_chat_and_session_limits_vs_authenticated_unlimited(client, admin_
         r_a = client.post("/api/ask", headers=admin_headers, json={"question": f"Ai ký Quyết định 125/QĐ-SGDĐT? ({i + 1})", "session_id": s_admin})
         assert r_a.status_code == 200
         assert r_a.json()["quota"]["unlimited"] is True
+
+
+def test_guest_session_detail_includes_quota(client):
+    sess = client.post("/api/sessions", json={"selected_doc_ids": ["qd_125"]}).json()
+    sid = sess["session_id"]
+    client.post("/api/ask", json={"question": "Ai ký Quyết định 125/QĐ-SGDĐT?", "session_id": sid})
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert detail["quota"]["session_id"] == sid
+    assert detail["quota"]["session_turns_used"] == 1
+    assert detail["quota"]["remaining_turns_in_session"] == 2
+
+
+def test_guest_quota_concurrent_race_condition(client, monkeypatch):
+    import concurrent.futures
+    import time
+
+    orig_handle = web_app.handle_archive_query
+
+    def slow_handle(*args, **kwargs):
+        time.sleep(0.05)
+        return orig_handle(*args, **kwargs)
+
+    monkeypatch.setattr(web_app, "handle_archive_query", slow_handle)
+
+    client.get("/api/sessions")
+    sid = client.post("/api/sessions", json={"selected_doc_ids": ["qd_125"]}).json()["session_id"]
+
+    # 6 request song song vào cùng 1 phiên -> chỉ tối đa 3 lượt được phép thành công
+    def ask_one(idx: int):
+        return client.post(
+            "/api/ask",
+            json={"question": f"Ai ký Quyết định 125/QĐ-SGDĐT? ({idx})", "session_id": sid},
+        ).status_code
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        statuses = list(pool.map(ask_one, range(6)))
+
+    assert statuses.count(200) == 3
+    assert statuses.count(403) == 3
+    assert web_app._chat_store().count_user_turns(sid) == 3
+
+    # 8 request tạo phiên song song -> tổng lượt tạo của khách (đã dùng 1 ở trên) không vượt quá 5
+    def create_one(_idx: int):
+        return client.post("/api/sessions", json={}).status_code
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        create_statuses = list(pool.map(create_one, range(8)))
+
+    assert create_statuses.count(200) == 4
+    assert create_statuses.count(403) == 4
+
+
+def test_per_account_session_isolation_and_ephemeral_guest(client, admin_headers):
+    store = web_app._chat_store()
+
+    # 1. Khách chưa đăng nhập chat trên cùng máy/IP -> không liệt kê và không lưu xuống tệp đĩa
+    g_new = client.post("/api/sessions", json={"selected_doc_ids": ["qd_125"]})
+    assert g_new.status_code == 200
+    g_sid = g_new.json()["session_id"]
+    assert g_new.json()["ephemeral"] is True
+    g_ask = client.post("/api/ask", json={"question": "Ai ký Quyết định 125/QĐ-SGDĐT?", "session_id": g_sid})
+    assert g_ask.status_code == 200
+    assert g_ask.json()["session"]["ephemeral"] is True
+
+    # GET /api/sessions của khách luôn rỗng kể cả trên cùng trình duyệt/IP
+    assert client.get("/api/sessions").json()["sessions"] == []
+
+    # Tải lại store từ đĩa -> phiên khách hoàn toàn không được lưu
+    store.reload()
+    assert store.count_persisted_sessions() == 0
+    assert store.get_session(g_sid, owner="admin") is None
+
+    # 2. Tài khoản admin tạo phiên -> lưu theo tài khoản admin; khách không thể xem/sửa/xóa/ghi đè
+    a_new = client.post("/api/sessions", headers=admin_headers, json={"title": "Phiên mật admin"})
+    assert a_new.status_code == 200
+    a_sid = a_new.json()["session_id"]
+    a_ask = client.post("/api/ask", headers=admin_headers, json={"question": "Ai ký Quyết định 125/QĐ-SGDĐT?", "session_id": a_sid})
+    assert a_ask.status_code == 200
+
+    admin_list = client.get("/api/sessions", headers=admin_headers).json()["sessions"]
+    assert [s["session_id"] for s in admin_list] == [a_sid]
+    assert client.get("/api/sessions").json()["sessions"] == []
+
+    # Khách thử truy cập / sửa / xóa hoặc gửi session_id của admin vào /api/ask
+    assert client.get(f"/api/sessions/{a_sid}").status_code == 404
+    assert client.patch(f"/api/sessions/{a_sid}", json={"title": "Chiếm quyền"}).status_code == 404
+    assert client.delete(f"/api/sessions/{a_sid}").status_code == 404
+    g_probe = client.post("/api/ask", json={"question": "Ai ký Quyết định 125/QĐ-SGDĐT?", "session_id": a_sid})
+    assert g_probe.status_code == 200
+    assert g_probe.json()["session_id"] != a_sid
+    assert client.get(f"/api/sessions/{a_sid}", headers=admin_headers).json()["messages"][0]["text"] != "Chiếm quyền"
+
+    # 3. Cô lập giữa hai tài khoản khác nhau (admin không thấy phiên của other_user)
+    other = store.create_session(title="Phiên tài khoản khác", owner="other_user")
+    other_sid = other["session_id"]
+    assert all(s["session_id"] != other_sid for s in client.get("/api/sessions", headers=admin_headers).json()["sessions"])
+    assert client.get(f"/api/sessions/{other_sid}", headers=admin_headers).status_code == 404
+    assert client.patch(f"/api/sessions/{other_sid}", headers=admin_headers, json={"title": "Sửa trộm"}).status_code == 404
+    assert client.delete(f"/api/sessions/{other_sid}", headers=admin_headers).status_code == 404
+

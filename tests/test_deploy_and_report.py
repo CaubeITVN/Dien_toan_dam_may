@@ -60,8 +60,11 @@ def test_default_openrouter_api_key_ready_and_masked():
     assert "c251fb75" not in st["api_key_masked"]
 
     nb_html = (ROOT / "web" / "static" / "notebooklm.html").read_text(encoding="utf-8")
+    nb_js = (ROOT / "web" / "static" / "notebooklm.js").read_text(encoding="utf-8")
     assert 'class="llm-cfg-btn hidden" id="btnLlmConfig"' in nb_html
-    assert 'id="llmToggle" checked' in nb_html
+    assert 'id="llmToggle"' not in nb_html
+    assert 'id="btnSelSources"' not in nb_html
+    assert 'const useLlm = true;' in nb_js
 
 
 def _assert_clean_academic_text(text: str) -> None:

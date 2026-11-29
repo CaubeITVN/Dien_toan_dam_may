@@ -163,3 +163,18 @@ def test_assistant_chunk_strategy_and_llm_meta():
     assert ans_fb.meta["n_kept"] == 0
     assert ans_fb.meta["n_dropped"] >= 1
     assert ans_fb.meta["fallback_extractive"] is True
+
+
+def test_llm_refusal_never_falls_back_to_extractive():
+    for refusal_text in (
+        "KHÔNG ĐỦ CĂN CỨ.",
+        "Các nguồn được cung cấp không đề cập đến câu hỏi này.",
+        "Tài liệu không có thông tin về thủ đô nước Pháp.",
+    ):
+        fake_refuse = FakeLLM(refusal_text)
+        ans = A.ask("Hội đồng chấm thi phải hoàn thành trước ngày nào?", generator=fake_refuse)
+        assert ans.status == "refused", f"LLM từ chối ({refusal_text}) không được fallback sang trích nguyên văn"
+        assert ans.kind == "llm"
+        assert ans.citations == []
+        assert ans.meta["llm_refused"] is True
+        assert ans.meta["fallback_extractive"] is False
