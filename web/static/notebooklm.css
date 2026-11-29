@@ -58,15 +58,15 @@ svg { flex: none; }
 .hidden { display: none !important; }
 
 /* thanh trên */
-.top { display: flex; align-items: center; gap: 12px; padding: 10px 18px; background: transparent; min-height: 54px; }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 16.5px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.top { display: flex; align-items: center; gap: 8px; padding: 8px 14px; background: transparent; min-height: 50px; overflow: hidden; }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 15px; flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .brand .logo { width: 30px; height: 30px; border-radius: var(--radius-sm); background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; flex: none; }
-.top-right { display: flex; align-items: center; gap: 10px; margin-left: auto; min-width: 0; }
-.top .stat { color: var(--muted); font-size: 12.5px; text-align: right; white-space: nowrap; }
+.top-right { display: flex; align-items: center; gap: 6px; margin-left: auto; flex: none; min-width: 0; }
+.top .stat { color: var(--muted); font-size: 12px; text-align: right; white-space: nowrap; }
 .portal-btn {
-  display: inline-flex; align-items: center; gap: 6px; background: var(--accent); color: var(--accent-ink);
-  text-decoration: none; padding: 6px 14px; border-radius: var(--radius-pill); font-size: 12.5px; font-weight: 600;
-  box-shadow: var(--shadow-sm); transition: background .15s; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 5px; background: var(--accent); color: var(--accent-ink);
+  text-decoration: none; padding: 5px 11px; border-radius: var(--radius-pill); font-size: 12px; font-weight: 600;
+  box-shadow: var(--shadow-sm); transition: background .15s; white-space: nowrap; flex: none;
 }
 .portal-btn:hover { background: var(--accent-hover); }
 .icon-btn { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; color: var(--muted); transition: background .15s, color .15s; }
@@ -98,12 +98,12 @@ svg { flex: none; }
 
 /* thanh chuyển cột */
 .col-nav-bar {
-  display: inline-flex; align-items: center; gap: 4px; background: var(--panel);
-  padding: 3px 5px; border-radius: var(--radius-pill); border: 1px solid var(--line); box-shadow: var(--shadow-sm); margin-left: 10px;
+  display: inline-flex; align-items: center; gap: 3px; background: var(--panel); flex: none;
+  padding: 3px 5px; border-radius: var(--radius-pill); border: 1px solid var(--line); box-shadow: var(--shadow-sm); margin-left: 4px;
 }
 .col-nav-btn {
-  display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: var(--radius-pill);
-  font-size: 12.5px; font-weight: 500; color: var(--muted); transition: background .15s, color .15s; border: 1px solid transparent; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: var(--radius-pill);
+  font-size: 12px; font-weight: 500; color: var(--muted); transition: background .15s, color .15s; border: 1px solid transparent; white-space: nowrap;
 }
 .col-nav-btn:hover { color: var(--text); background: var(--panel-2); }
 .col-nav-btn.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); font-weight: 600; }
@@ -311,7 +311,7 @@ details.more td { padding: 3px 6px; border-bottom: 1px solid var(--line); vertic
 
 /* màn hình hẹp */
 .mobile-tabs { display: none; }
-@media (max-width: 1024px) {
+@media (max-width: 1240px) {
   .top .stat { display: none; }
 }
 @media (max-width: 1180px) {

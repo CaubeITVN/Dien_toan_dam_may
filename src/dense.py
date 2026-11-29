@@ -8,6 +8,7 @@
 - Mã hóa cả kho dùng GPU nếu có; sau đó chuyển mô hình về CPU để nhường GPU cho LLM; truy vấn chạy CPU.
 """
 import hashlib
+import importlib.util
 import os
 import re
 import threading
@@ -217,6 +218,8 @@ class CrossEncoderReranker:
 def default_encoder() -> "E5Encoder | None":
     """Bộ mã hóa nếu mô hình đã tải và không tắt bằng biến môi trường DENSE=0; ngược lại None (chỉ từ khóa)."""
     if os.environ.get("DENSE", "1") == "0":
+        return None
+    if importlib.util.find_spec("torch") is None or importlib.util.find_spec("transformers") is None:
         return None
     enc = E5Encoder()
     return enc if enc.is_downloaded() else None

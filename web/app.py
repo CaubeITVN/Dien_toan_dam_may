@@ -773,6 +773,22 @@ def _contiguous_chain(hits: list[list]) -> list:
     return best
 
 
+def _local_fallback_pdf(doc_id: str) -> Path | None:
+    if not _SAFE_DOC_ID.match(doc_id) or ".." in doc_id:
+        return None
+    raw_dir = os.environ.get("LOCAL_RAW_FALLBACK_DIR", "").strip()
+    if not raw_dir:
+        return None
+    try:
+        root = Path(raw_dir).resolve()
+        candidate = (root / f"{doc_id}.pdf").resolve()
+    except OSError:
+        return None
+    if candidate.is_relative_to(root) and candidate.is_file():
+        return candidate
+    return None
+
+
 @lru_cache(maxsize=6)
 def render_png(doc_id: str, page_no: int, start: int, end: int) -> bytes:
     a = _assistant()
@@ -781,7 +797,7 @@ def render_png(doc_id: str, page_no: int, start: int, end: int) -> bytes:
         raise HTTPException(404, "Không có trang này")
     path = state.get("paths", {}).get(doc_id)
     if path is None or not path.exists():
-        fetched = get_cloud_store().ensure_raw_pdf(doc_id, RAW_DIR)
+        fetched = get_cloud_store().ensure_raw_pdf(doc_id, RAW_DIR) or _local_fallback_pdf(doc_id)
         if fetched is not None:
             with _state_lock:
                 state.setdefault("paths", {})[doc_id] = fetched
@@ -834,7 +850,7 @@ def doc_pdf(doc_id: str, request: Request = None):
         if candidate.is_relative_to(raw_root) and candidate.exists():
             path = candidate
         else:
-            fetched = get_cloud_store().ensure_raw_pdf(doc_id, RAW_DIR)
+            fetched = get_cloud_store().ensure_raw_pdf(doc_id, RAW_DIR) or _local_fallback_pdf(doc_id)
             if fetched is None or not fetched.exists():
                 raise HTTPException(404, "Không tìm thấy tệp PDF của văn bản này trong kho nguồn")
             with _state_lock:
