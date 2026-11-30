@@ -328,17 +328,29 @@ def _ocr_task(task: tuple) -> dict:
     return {k: rec[k] for k in ("doc_id", "page_no", "seconds", "machine", "from_cache")} | {"n_lines": len(rec["lines"])}
 
 
+def default_ocr_engine(steps: tuple[str, ...] = UPLOAD_STEPS):
+    """Chọn engine OCR mặc định: ưu tiên Google Cloud Vision nếu đã cấu hình API key, dự phòng Tesseract."""
+    from src.google_ocr import FallbackOcrEngine, GoogleVisionEngine, configured_ocr_engine, google_vision_api_key
+
+    cfg = configured_ocr_engine()
+    if cfg != "tesseract" and google_vision_api_key():
+        return FallbackOcrEngine(GoogleVisionEngine(), lambda: TesseractEngine(steps=steps))
+    return TesseractEngine(steps=steps)
+
+
 def ocr_document(pdf_path: Path, doc_id: str, engine=None, cache_dir: Path = OCR_DIR) -> list[dict]:
     """OCR một PDF bất kỳ (dùng cho tệp tải lên), cùng ba bước như kho chính, có cache:
     cả trang cho trang scan · vùng đầu trang 1 nếu là trang chữ số · khối họ tên người ký trên trang scan.
-    Với Tesseract thật, gọi thêm Vision-OCR (nếu có API key) chỉ để đọc ảnh đầu trang 1 & chữ ký.
-    `engine=None`: tự tạo TesseractEngine. Trả các bản ghi cache (có `from_cache`).
+    Mặc định dùng Google Cloud Vision nếu đã cấu hình API key (giữ màu, trả bbox chuẩn, dự phòng Tesseract);
+    với Tesseract thuần sẽ gọi thêm Vision-OCR đọc ảnh đầu trang 1 & chữ ký nếu bật OpenRouter.
+    `engine=None`: tự chọn qua `default_ocr_engine`. Trả các bản ghi cache (có `from_cache`).
     """
     from src.pdf_io import load_pages, render_page
 
     pages = load_pages(pdf_path)
-    engine = engine or TesseractEngine(steps=UPLOAD_STEPS)
+    engine = engine or default_ocr_engine(steps=UPLOAD_STEPS)
     use_vlm = isinstance(engine, TesseractEngine)
+    is_google = getattr(engine, "name", "") == "google_vision"
     records = []
     for page in pages:
         if page.is_scan:
@@ -350,7 +362,7 @@ def ocr_document(pdf_path: Path, doc_id: str, engine=None, cache_dir: Path = OCR
         image = header_crop(render_page(pdf_path, 1))
         records.append(ocr_page_cached(doc_id, 1, image, engine, cache_dir, part="header"))
         header_done = True
-    page_no = signature_page(doc_id, cache_dir)
+    page_no = None if is_google else signature_page(doc_id, cache_dir)
     if page_no is not None:
         rec = load_cached(doc_id, page_no, cache_dir)
         box = signature_box(rec)

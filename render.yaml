@@ -25,6 +25,10 @@ services:
         value: nvidia/nemotron-3-ultra-550b-a55b:free
       - key: OPENROUTER_VISION_MODEL
         value: nvidia/nemotron-3.5-super-vl:free
+      - key: OCR_ENGINE
+        value: auto
+      - key: GOOGLE_VISION_API_KEY
+        sync: false
       - key: HF_STORAGE_REPO
         value: nhatlx205/tra-cuu-luu-tru-so-storage
       - key: APP_SECRET_KEY

@@ -39,6 +39,7 @@ from src.chat_store import (
 )
 from src.cloud_store import get_cloud_store
 from src.config import DATA_DIR, MODELS_DIR, OCR_DIR, RAW_DIR
+from src.google_ocr import configure_ocr_engine, ocr_engine_status
 from src.ingest import PAGES_PATH, read_jsonl, read_manifest
 from src.llm import LocalLLM
 from src.metrics import normalize_for_eval
@@ -279,6 +280,7 @@ def cloud_status():
         "storage": get_cloud_store().status(),
         "auth": get_auth_manager().status(),
         "llm": _llm().status(),
+        "ocr": ocr_engine_status(),
         "corpus": corpus,
     }
 
@@ -866,6 +868,30 @@ def llm_load(request: Request):
         if llm.model is None:
             llm.load()
     return llm.status()
+
+
+class OCRConfigRequest(BaseModel):
+    engine: str | None = None
+    google_vision_api_key: str | None = None
+    clear_api_key: bool = False
+
+
+@app.get("/api/ocr/status")
+def ocr_status():
+    return ocr_engine_status()
+
+
+@app.post("/api/ocr/config")
+def ocr_config_post(req: OCRConfigRequest, request: Request):
+    _require_auth(request, ("admin",))
+    try:
+        return configure_ocr_engine(
+            engine=req.engine,
+            api_key=req.google_vision_api_key,
+            clear_api_key=req.clear_api_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 def suggestions(doc_id: str) -> list[str]:

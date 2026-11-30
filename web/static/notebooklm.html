@@ -7,8 +7,8 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/notebooklm.css?v=13">
-<script src="/static/notebooklm.js?v=13" defer></script>
+<link rel="stylesheet" href="/static/notebooklm.css?v=14">
+<script src="/static/notebooklm.js?v=14" defer></script>
 </head>
 <body>
 <header class="top" role="banner">
@@ -255,6 +255,29 @@
         <div class="set-row">
           <span class="small muted" id="llmInfo">Đang kiểm tra…</span>
           <button class="sum-btn" id="btnOpenLlmFromSettings" type="button">Cấu hình API</button>
+        </div>
+      </div>
+
+      <div class="set-section">
+        <div class="set-title">Nhận dạng OCR (Google Cloud Vision)</div>
+        <div class="small muted" id="ocrInfo" style="margin-bottom:8px;">Đang kiểm tra…</div>
+        <div class="llm-field" style="margin-bottom:8px;">
+          <label for="ocrEngineSel">Công cụ OCR cho PDF tải lên</label>
+          <select id="ocrEngineSel">
+            <option value="auto">Tự động (Google Vision nếu có key, dự phòng Tesseract)</option>
+            <option value="google_vision">Google Cloud Vision API (miễn phí 1.000 trang/tháng)</option>
+            <option value="tesseract">Tesseract cục bộ (offline)</option>
+          </select>
+        </div>
+        <div class="llm-field" style="margin-bottom:8px;">
+          <label for="ocrApiKeyInput">GOOGLE_VISION_API_KEY</label>
+          <input type="password" id="ocrApiKeyInput" placeholder="AIza..." autocomplete="off">
+          <div class="small muted" id="ocrKeyStatus"></div>
+        </div>
+        <div class="small llm-msg hidden" id="ocrSettingsMsg" role="alert"></div>
+        <div class="set-row" style="margin-top:8px;">
+          <button class="sum-btn hidden" id="ocrClearKeyBtn" type="button">Xóa key OCR</button>
+          <button class="portal-btn" id="ocrSaveBtn" type="button">Lưu cấu hình OCR</button>
         </div>
       </div>
 

@@ -644,10 +644,49 @@ document.addEventListener("click", (e) => {
   }
 });
 
+function setOcrSettingsMsg(msg, isOk = false) {
+  const box = $("ocrSettingsMsg");
+  if (!box) return;
+  box.textContent = msg || "";
+  box.classList.toggle("hidden", !msg);
+  box.classList.toggle("ok", Boolean(isOk));
+}
+
+function applyOcrStatus(st) {
+  if (!st) return;
+  if ($("ocrInfo")) {
+    const modeLabel = st.active_engine === "google_vision"
+      ? `Google Cloud Vision API · ${st.render_dpi || 240} DPI`
+      : st.active_engine === "tesseract"
+        ? `Tesseract (${st.tessdata_best ? "tessdata_best" : "chuẩn"}) · ${st.render_dpi || 240} DPI`
+        : `${st.active_engine}`;
+    $("ocrInfo").textContent = `Đang dùng: ${modeLabel}`;
+  }
+  if ($("ocrEngineSel") && st.configured_engine) $("ocrEngineSel").value = st.configured_engine;
+  if ($("ocrKeyStatus")) {
+    $("ocrKeyStatus").textContent = st.google_vision_configured
+      ? `Đã lưu khóa: ${st.google_vision_key_masked || "••••"} (để trống nếu giữ nguyên)`
+      : "Chưa có GOOGLE_VISION_API_KEY (miễn phí 1.000 trang/tháng trên Google Cloud).";
+  }
+  if ($("ocrClearKeyBtn")) $("ocrClearKeyBtn").classList.toggle("hidden", !st.google_vision_configured);
+}
+
+async function refreshOcrSettings() {
+  try {
+    const st = await api("/api/ocr/status");
+    applyOcrStatus(st);
+  } catch {
+    if ($("ocrInfo")) $("ocrInfo").textContent = "(Chưa kiểm tra được trạng thái OCR)";
+  }
+}
+
 function openSettingsModal() {
   closeSystemPopover();
   applyTheme(store.get("theme", null));
   renderSystemPopover(false);
+  if ($("ocrApiKeyInput")) $("ocrApiKeyInput").value = "";
+  setOcrSettingsMsg("");
+  refreshOcrSettings();
   $("settingsModal")?.classList.remove("hidden");
 }
 function closeSettingsModal() {
@@ -660,6 +699,55 @@ if ($("settingsModal")) $("settingsModal").addEventListener("click", (e) => { if
 if ($("btnResetLayout")) $("btnResetLayout").onclick = () => { resetLayoutDefaults(); closeSettingsModal(); };
 if ($("btnOpenLlmFromSettings")) $("btnOpenLlmFromSettings").onclick = () => { closeSettingsModal(); openLlmModal(); };
 if ($("btnTestRefusal")) $("btnTestRefusal").onclick = () => { closeSettingsModal(); send(REFUSAL_TEST_QUESTION); };
+
+if ($("ocrSaveBtn")) {
+  $("ocrSaveBtn").onclick = async () => {
+    const engine = $("ocrEngineSel")?.value || "auto";
+    const rawKey = ($("ocrApiKeyInput")?.value || "").trim();
+    const payload = {engine};
+    if (rawKey) payload.google_vision_api_key = rawKey;
+    $("ocrSaveBtn").disabled = true;
+    setOcrSettingsMsg("");
+    try {
+      const st = await api("/api/ocr/config", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload),
+      });
+      if ($("ocrApiKeyInput")) $("ocrApiKeyInput").value = "";
+      applyOcrStatus(st);
+      setOcrSettingsMsg("Đã lưu cấu hình OCR.", true);
+    } catch (e) {
+      setOcrSettingsMsg(e.status === 401 || e.status === 403
+        ? "Vui lòng đăng nhập Quản trị viên (Admin) trước khi lưu cấu hình OCR."
+        : (e.message || "Không lưu được cấu hình OCR."));
+    } finally {
+      $("ocrSaveBtn").disabled = false;
+    }
+  };
+}
+if ($("ocrClearKeyBtn")) {
+  $("ocrClearKeyBtn").onclick = async () => {
+    $("ocrClearKeyBtn").disabled = true;
+    setOcrSettingsMsg("");
+    try {
+      const st = await api("/api/ocr/config", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({clear_api_key: true}),
+      });
+      if ($("ocrApiKeyInput")) $("ocrApiKeyInput").value = "";
+      applyOcrStatus(st);
+      setOcrSettingsMsg("Đã xóa GOOGLE_VISION_API_KEY.", true);
+    } catch (e) {
+      setOcrSettingsMsg(e.status === 401 || e.status === 403
+        ? "Vui lòng đăng nhập Quản trị viên (Admin) trước khi xóa khóa OCR."
+        : (e.message || "Không xóa được khóa OCR."));
+    } finally {
+      $("ocrClearKeyBtn").disabled = false;
+    }
+  };
+}
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
