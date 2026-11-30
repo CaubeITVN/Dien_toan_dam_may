@@ -655,8 +655,11 @@ function setOcrSettingsMsg(msg, isOk = false) {
 function applyOcrStatus(st) {
   if (!st) return;
   if ($("ocrInfo")) {
+    const gLabel = st.google_api_mode === "gemini_api"
+      ? "Google Gemini Vision OCR"
+      : "Google Vision / Gemini OCR";
     const modeLabel = st.active_engine === "google_vision"
-      ? `Google Cloud Vision API · ${st.render_dpi || 240} DPI`
+      ? `${gLabel} · ${st.render_dpi || 240} DPI`
       : st.active_engine === "tesseract"
         ? `Tesseract (${st.tessdata_best ? "tessdata_best" : "chuẩn"}) · ${st.render_dpi || 240} DPI`
         : `${st.active_engine}`;
@@ -666,7 +669,7 @@ function applyOcrStatus(st) {
   if ($("ocrKeyStatus")) {
     $("ocrKeyStatus").textContent = st.google_vision_configured
       ? `Đã lưu khóa: ${st.google_vision_key_masked || "••••"} (để trống nếu giữ nguyên)`
-      : "Chưa có GOOGLE_VISION_API_KEY (miễn phí 1.000 trang/tháng trên Google Cloud).";
+      : "Chưa có GOOGLE_VISION_API_KEY (hỗ trợ khóa Google AI Studio AQ.../AIza... miễn phí).";
   }
   if ($("ocrClearKeyBtn")) $("ocrClearKeyBtn").classList.toggle("hidden", !st.google_vision_configured);
 }

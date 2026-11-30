@@ -173,3 +173,50 @@ def test_ocr_settings_endpoints_and_default_engine(tmp_path, monkeypatch):
         assert r_clr.json()["active_engine"] == "tesseract"
 
     web_app.state.clear()
+
+
+def test_gemini_vision_ocr_parsing_routing_and_401_fallback():
+    gemini_resp = {
+        "candidates": [{
+            "content": {
+                "parts": [{
+                    "text": (
+                        '[{"text": "SỞ GIÁO DỤC - ĐÀO TẠO", "box_2d": [100, 60, 130, 340]}, '
+                        '{"text": "CỘNG HOÀ XÃ HỘI CHỦ NGHĨA VIỆT NAM", "box_2d": [100, 540, 130, 920]}, '
+                        '{"text": "Số: 21/BC-SGD&ĐT", "box_2d": [140, 60, 170, 320]}, '
+                        '{"text": "BÁO CÁO", "box_2d": [210, 420, 240, 580]}]'
+                    )
+                }]
+            }
+        }]
+    }
+    lines = google_ocr.parse_gemini_ocr_response(gemini_resp, page_width=1000, page_height=2000)
+    assert len(lines) == 4
+    num_line = next(l for l in lines if "21/BC-SGD&ĐT" in l.text)
+    assert num_line.bbox == (60, 280, 320, 340)
+    texts = [l.text for l in lines]
+    assert texts.index("Số: 21/BC-SGD&ĐT") < texts.index("CỘNG HOÀ XÃ HỘI CHỦ NGHĨA VIỆT NAM") < texts.index("BÁO CÁO")
+
+    # 1. Khóa dạng AQ. -> gọi thẳng Gemini endpoint
+    calls = []
+    img = np.full((300, 500, 3), 255, dtype=np.uint8)
+    eng_aq = google_ocr.GoogleVisionEngine(
+        api_key="AQ.Ab8RNTestKey",
+        requester=lambda payload, k: (_ for _ in ()).throw(AssertionError("Không được gọi Cloud Vision cho khóa AQ.")),
+        gemini_requester=lambda url, payload, k: (calls.append(url), gemini_resp)[1],
+    )
+    res_aq = eng_aq(img)
+    assert len(calls) == 1 and "generativelanguage.googleapis.com" in calls[0]
+    assert any("21/BC-SGD&ĐT" in l.text for l in res_aq)
+
+    # 2. Khóa AIza bị Cloud Vision từ chối 401 -> tự động chuyển sang Gemini endpoint
+    gem_calls = []
+    eng_fb = google_ocr.GoogleVisionEngine(
+        api_key="AIzaFallbackKey",
+        requester=lambda payload, k: (_ for _ in ()).throw(RuntimeError("Google API lỗi HTTP 401: API keys are not supported")),
+        gemini_requester=lambda url, payload, k: (gem_calls.append(url), gemini_resp)[1],
+    )
+    res_fb = eng_fb(img)
+    assert len(gem_calls) == 1
+    assert any("21/BC-SGD&ĐT" in l.text for l in res_fb)
+
