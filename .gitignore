@@ -14,23 +14,3 @@ data/uploads/up_*
 data/summaries/
 models/*.pt
 models/*.pth
-
-# Chi giu source code de chay Render
-.agent/
-.claude/
-.devcontainer/
-.github/
-.specify/
-specs/
-tests/
-reports/
-models/dense/
-/Dockerfile
-/README.md
-/HUONG_DAN_CHAY.txt
-/docker-compose.yml
-/hf_space_readme.md
-/pytest.ini
-/requirements-deploy.txt
-/.env.example
-data/README.md
