@@ -36,6 +36,7 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
           PYTHONUTF8: "1"
+          OPENROUTER_API_KEY: ci-dummy-key-not-a-secret-0000
         run: python -m pytest -q
 
       - name: Verify decoupled cloud deployment bundle
